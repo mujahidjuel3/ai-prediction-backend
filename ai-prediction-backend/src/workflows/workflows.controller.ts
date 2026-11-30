@@ -1,7 +1,7 @@
 import { Body, Controller, Get, Headers, Param, Patch, Post, Query, UseGuards, ForbiddenException, NotFoundException, ConflictException, ServiceUnavailableException, BadRequestException } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
-import { AlertStatus, Role } from '@prisma/client';
-import { IsBoolean, IsEmail, IsIn, IsOptional, IsString, IsUUID, MaxLength, MinLength } from 'class-validator';
+import { AlertStatus, Role, Prisma } from '@prisma/client';
+import { IsBoolean, IsEmail, IsIn, IsOptional, IsString, IsUUID, MaxLength, MinLength, IsArray, ArrayMaxSize, ArrayUnique, IsNumber, Min, Max } from 'class-validator';
 import { AuthUser, CurrentUser } from '../common/decorators/current-user.decorator';
 import { Roles } from '../common/decorators/roles.decorator';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
@@ -18,6 +18,21 @@ class ProfileDto { @IsOptional() @IsString() @MinLength(2) @MaxLength(160) name?
 class PreferencesDto { @IsOptional() @IsBoolean() inApp?:boolean; @IsOptional() @IsBoolean() email?:boolean; @IsOptional() @IsBoolean() weeklySummary?:boolean; @IsOptional() @IsBoolean() highRiskAlerts?:boolean; @IsOptional() @IsBoolean() attendanceAlerts?:boolean; }
 class CreateNotificationDto { @IsUUID() recipientId!:string; @IsString() @MinLength(1) @MaxLength(180) title!:string; @IsString() @MinLength(1) @MaxLength(1000) message!:string; }
 class DemoGenerateDto { @IsOptional() @IsUUID() termId?: string; }
+
+class MlTrainingDto {
+  @IsString() @MinLength(100) @MaxLength(5000000) csv!: string;
+  @IsString() @MinLength(1) @MaxLength(120) target!: string;
+  @IsString() @MinLength(20) @MaxLength(500) target_definition!: string;
+  @IsArray() @ArrayMaxSize(50) @ArrayUnique() @IsString({ each: true }) features!: string[];
+  @IsString() @MinLength(1) @MaxLength(80) positive_label!: string;
+  @IsOptional() @IsString() student_column?: string;
+  @IsOptional() @IsString() time_column?: string;
+  @IsOptional() @IsArray() @ArrayMaxSize(10) @ArrayUnique() @IsString({ each: true }) unique_key?: string[];
+  @IsOptional() @IsNumber() @Min(0.1) @Max(0.4) test_size?: number;
+  @IsOptional() @IsNumber() @Min(1) @Max(999999) seed?: number;
+  @IsIn(['synthetic_demo', 'validated_model']) data_mode!: 'synthetic_demo' | 'validated_model';
+}
+
 class TestEmailDto {
   @IsEmail() to!: string;
   @IsOptional() @IsString() @MinLength(1) @MaxLength(180) subject?: string;
@@ -65,6 +80,91 @@ export class WorkflowsController {
  /** Admin-only connectivity probe. Does not generate or persist predictions. */
  @Roles(Role.ADMIN) @Get('ml/status') async mlStatus(){
   return { data: await this.demoPredictions.status() };
+ }
+
+ @Roles(Role.ADMIN) @Post('ml/training') async trainModel(
+  @Body() dto: MlTrainingDto,
+  @CurrentUser() actor: AuthUser,
+ ) {
+  if (process.env.ML_INTEGRATION_ENABLED !== 'true') {
+   throw new ServiceUnavailableException('ML integration is disabled.');
+  }
+
+  const result = await this.ml.train(dto);
+  if (result.trainingStatus !== 'STAGED' ||
+      result.isSynthetic !== (result.operatingMode === 'synthetic_demo')) {
+   throw new BadRequestException('ML service returned an invalid staged training result.');
+  }
+
+  const version = await this.prisma.$transaction(async tx => {
+   const model = await tx.modelVersion.create({
+    data: {
+     version: result.modelVersion,
+     artifactSha256: result.modelSha256,
+     targetDefinition: result.targetDefinition,
+     featureSchema: {
+      features: result.features,
+      runId: result.runId,
+      dataSha256: result.dataSha256,
+      trainRows: result.trainRows,
+      testRows: result.testRows,
+      operatingMode: result.operatingMode,
+      isSynthetic: result.isSynthetic,
+      artifactVersionDir: result.artifactVersionDir,
+     } as Prisma.InputJsonValue,
+     metrics: {
+      metrics: result.metrics,
+      candidateMetrics: result.candidateMetrics,
+      dataQuality: result.dataQuality,
+      probabilityCalibrated: result.probabilityCalibrated,
+      disclaimer: result.disclaimer,
+      isSynthetic: result.isSynthetic,
+      operatingMode: result.operatingMode,
+     } as Prisma.InputJsonValue,
+     active: false,
+    },
+   });
+
+   await tx.auditLog.create({
+    data: {
+     actorId: actor.id,
+     action: 'ML_MODEL_TRAINED_STAGED',
+     entityType: 'ModelVersion',
+     entityId: model.id,
+     changes: {
+      version: result.modelVersion,
+      isSynthetic: result.isSynthetic,
+      operatingMode: result.operatingMode,
+     },
+    },
+   });
+   return model;
+  });
+
+  return {
+   data: {
+    model: version,
+    training: result,
+    message: 'Training completed. Model is STAGED and inactive; activation requires separate approval.',
+   },
+  };
+ }
+
+ @Roles(Role.ADMIN) @Get('ml/models') async mlModels() {
+  const models = await this.prisma.modelVersion.findMany({
+   orderBy: { createdAt: 'desc' },
+   take: 100,
+  });
+  return {
+   data: models.map(model => {
+    const schema = model.featureSchema as Record<string, unknown>;
+    return {
+     ...model,
+     isSynthetic: schema?.isSynthetic === true,
+     status: model.active ? 'ACTIVE' : 'STAGED',
+    };
+   }),
+  };
  }
  /**
   * Demo-only synthetic inference + persistence. Explicitly labeled DEMO / SYNTHETIC.

@@ -14,6 +14,26 @@ export interface MlReadyStatus {
   versions?: string[];
 }
 
+export interface MlTrainingResult {
+  trainingStatus: 'STAGED';
+  runId: string;
+  modelVersion: string;
+  modelSha256: string;
+  dataSha256: string;
+  trainRows: number;
+  testRows: number;
+  artifactVersionDir: string;
+  operatingMode: MlOperatingMode;
+  isSynthetic: boolean;
+  features: string[];
+  targetDefinition: string;
+  metrics: Record<string, unknown>;
+  candidateMetrics: Record<string, unknown>;
+  dataQuality: Record<string, unknown>;
+  probabilityCalibrated: boolean;
+  disclaimer: string;
+}
+
 export interface MlPredictionResult {
   modelVersion: string;
   prediction: string;
@@ -76,6 +96,26 @@ export class MlClientService {
     const body = await this.requestJson<{ data: MlPredictionResult }>('POST', '/v1/predict', {
       auth: true,
       payload: { features },
+    });
+    return body.data;
+  }
+
+  async train(payload: {
+    csv: string;
+    target: string;
+    target_definition: string;
+    features: string[];
+    positive_label: string;
+    student_column?: string;
+    time_column?: string;
+    unique_key?: string[];
+    test_size?: number;
+    seed?: number;
+    data_mode: 'synthetic_demo' | 'validated_model';
+  }): Promise<MlTrainingResult> {
+    const body = await this.requestJson<{ data: MlTrainingResult }>('POST', '/v1/train', {
+      auth: true,
+      payload,
     });
     return body.data;
   }
