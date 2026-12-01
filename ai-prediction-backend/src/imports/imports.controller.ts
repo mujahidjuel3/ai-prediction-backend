@@ -83,7 +83,7 @@ export class ImportsController{
    }
    await tx.importJob.update({where:{id},data:{status:'COMMITTED',committedAt:new Date()}});
    await tx.auditLog.create({data:{actorId:actor.id,action:'STUDENT_IMPORT_COMMIT',entityType:'ImportJob',entityId:id,changes:{committedRows:rows.length,skippedInvalidRows:job.errorCount}}});
-  });
+  }, { maxWait: 10000, timeout: 60000 });
   return{data:{jobId:id,committedRows:rows.length,skippedInvalidRows:job.errorCount}};
  }
 
