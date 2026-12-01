@@ -98,5 +98,127 @@ export class ImportsController{
   const valid=preliminary.flatMap(r=>r.normalized&&r.errors.length===0?[r.normalized]:[]);const normalizedErrors=preliminary.flatMap(r=>r.errors.map(message=>({rowNumber:r.line,message})));const job=await this.prisma.importJob.create({data:{createdById:actor.id,idempotencyKey:key,fileSha256:hash,totalRows:raw.length,validRows:valid.length,errorCount:normalizedErrors.length,payload:valid as unknown as Prisma.InputJsonValue,errors:{create:normalizedErrors.map(e=>({rowNumber:e.rowNumber,message:e.message}))}}});await this.prisma.auditLog.create({data:{actorId:actor.id,action:'IMPORT_PREVIEW',entityType:'ImportJob',entityId:job.id,changes:{totalRows:raw.length,validRows:valid.length,errorCount:normalizedErrors.length,fileSha256:hash}}});return{data:{jobId:job.id,totalRows:raw.length,validRows:valid.length,errorCount:normalizedErrors.length,rows:preliminary.map(r=>({line:r.line,valid:r.errors.length===0,errors:r.errors}))}};
  }
  @Get(':id') async getJob(@Param('id') id:string,@CurrentUser() actor:AuthUser){const job=await this.prisma.importJob.findFirst({where:{id,createdById:actor.id},include:{errors:{orderBy:{rowNumber:'asc'}}},omit:{payload:true}});if(!job)throw new NotFoundException('Import job not found');return{data:job};}
- @Post(':id/commit') async commit(@Param('id') id:string,@Body() dto:CommitDto,@CurrentUser() actor:AuthUser){const job=await this.prisma.importJob.findFirst({where:{id,createdById:actor.id}});if(!job)throw new NotFoundException('Import job not found');if(job.status!=='PREVIEWED')throw new ConflictException('Import job has already been processed');if(job.errorCount&&!dto.acknowledgeInvalidRows)throw new ConflictException('Review and explicitly acknowledge invalid rows before committing valid rows');if(isStudentImportPayload(job.payload))throw new ConflictException('Use POST /imports/students/:id/commit for student roster imports');const rows=(job.payload as unknown as ValidatedRow[]|null)??[];if(!rows.length)throw new ConflictException('There are no valid rows to commit');await this.prisma.$transaction(async tx=>{for(const row of rows){const enrolled=await tx.enrollment.findFirst({where:{studentId:row.studentId,offeringId:row.offeringId,status:'ENROLLED'},select:{id:true}});if(!enrolled)throw new ConflictException(`Row ${row.line}: student is no longer enrolled`);if(row.kind==='attendance'){await tx.attendanceRecord.create({data:{studentId:row.studentId,offeringId:row.offeringId,sessionDate:new Date(`${row.date}T00:00:00Z`),status:row.status!}});}else{let assessment=await tx.assessment.findFirst({where:{offeringId:row.offeringId,name:row.assessmentName!}});if(!assessment)assessment=await tx.assessment.create({data:{offeringId:row.offeringId,name:row.assessmentName!,kind:row.assessmentKind!,maxScore:row.maxScore!,weight:row.weight??null}});else if(assessment.kind!==row.assessmentKind||Number(assessment.maxScore)!==row.maxScore||((assessment.weight===null?row.weight===null:Number(assessment.weight)===row.weight)===false))throw new ConflictException(`Row ${row.line}: assessment definition changed after preview`);await tx.assessmentScore.create({data:{assessmentId:assessment.id,studentId:row.studentId,score:row.score!}});}}await tx.importJob.update({where:{id},data:{status:'COMMITTED',committedAt:new Date()}});await tx.auditLog.create({data:{actorId:actor.id,action:'IMPORT_COMMIT',entityType:'ImportJob',entityId:id,changes:{committedRows:rows.length,skippedInvalidRows:job.errorCount}}});}, { maxWait: 10000, timeout: 60000 });return{data:{jobId:id,committedRows:rows.length,skippedInvalidRows:job.errorCount}};}
+
+ @Post(':id/commit')
+ async commit(@Param('id') id:string,@Body() dto:CommitDto,@CurrentUser() actor:AuthUser) {
+  const job = await this.prisma.importJob.findFirst({
+   where:{id,createdById:actor.id}
+  });
+  if(!job) throw new NotFoundException('Import job not found');
+  if(job.status!=='PREVIEWED') throw new ConflictException('Import job has already been processed');
+  if(job.errorCount&&!dto.acknowledgeInvalidRows) throw new ConflictException('Review and explicitly acknowledge invalid rows before committing valid rows');
+  if(isStudentImportPayload(job.payload)) throw new ConflictException('Use POST /imports/students/:id/commit for student roster imports');
+
+  const rows=(job.payload as unknown as ValidatedRow[]|null)??[];
+  if(!rows.length) throw new ConflictException('There are no valid rows to commit');
+
+  await this.prisma.$transaction(async tx=>{
+   const scoreRows=rows.filter(r=>r.kind==='score');
+   const attendanceRows=rows.filter(r=>r.kind==='attendance');
+
+   const pairs=[...new Map(rows.map(r=>[
+    `${r.studentId}|${r.offeringId}`,
+    {studentId:r.studentId,offeringId:r.offeringId}
+   ])).values()];
+
+   const enrollments=await tx.enrollment.findMany({
+    where:{status:'ENROLLED',OR:pairs},
+    select:{studentId:true,offeringId:true}
+   });
+   const enrolled=new Set(enrollments.map(e=>`${e.studentId}|${e.offeringId}`));
+   const missing=pairs.find(p=>!enrolled.has(`${p.studentId}|${p.offeringId}`));
+   if(missing) throw new ConflictException('A student is no longer actively enrolled in this offering');
+
+   if(attendanceRows.length){
+    await tx.attendanceRecord.createMany({
+     data:attendanceRows.map(r=>({
+      studentId:r.studentId,
+      offeringId:r.offeringId,
+      sessionDate:new Date(`${r.date}T00:00:00Z`),
+      status:r.status!
+     }))
+    });
+   }
+
+   if(scoreRows.length){
+    const definitions=[...new Map(scoreRows.map(r=>[
+     `${r.offeringId}|${r.assessmentName!.toLowerCase()}`,
+     {
+      offeringId:r.offeringId,
+      name:r.assessmentName!,
+      kind:r.assessmentKind!,
+      maxScore:r.maxScore!,
+      weight:r.weight??null
+     }
+    ])).values()];
+
+    const names=[...new Set(definitions.map(d=>d.name))];
+    const offeringIds=[...new Set(definitions.map(d=>d.offeringId))];
+
+    let assessments=await tx.assessment.findMany({
+     where:{offeringId:{in:offeringIds},name:{in:names}},
+     select:{id:true,offeringId:true,name:true,kind:true,maxScore:true,weight:true}
+    });
+
+    const existingKeys=new Set(assessments.map(a=>`${a.offeringId}|${a.name.toLowerCase()}`));
+    const missingDefinitions=definitions.filter(d=>!existingKeys.has(`${d.offeringId}|${d.name.toLowerCase()}`));
+
+    if(missingDefinitions.length){
+     await tx.assessment.createMany({
+      data:missingDefinitions.map(d=>({
+       offeringId:d.offeringId,
+       name:d.name,
+       kind:d.kind,
+       maxScore:d.maxScore,
+       weight:d.weight
+      })),
+      skipDuplicates:true
+     });
+
+     assessments=await tx.assessment.findMany({
+      where:{offeringId:{in:offeringIds},name:{in:names}},
+      select:{id:true,offeringId:true,name:true,kind:true,maxScore:true,weight:true}
+     });
+    }
+
+    const assessmentMap=new Map(assessments.map(a=>[
+     `${a.offeringId}|${a.name.toLowerCase()}`,a
+    ]));
+
+    for(const d of definitions){
+     const a=assessmentMap.get(`${d.offeringId}|${d.name.toLowerCase()}`);
+     if(!a || a.kind!==d.kind || Number(a.maxScore)!==d.maxScore ||
+       (a.weight===null?d.weight!==null:d.weight===null || Number(a.weight)!==d.weight)){
+      throw new ConflictException(`Assessment definition differs: ${d.name}`);
+     }
+    }
+
+    const scoreData=scoreRows.map(r=>{
+     const a=assessmentMap.get(`${r.offeringId}|${r.assessmentName!.toLowerCase()}`);
+     if(!a) throw new ConflictException(`Assessment not found: ${r.assessmentName}`);
+     return {assessmentId:a.id,studentId:r.studentId,score:r.score!};
+    });
+
+    await tx.assessmentScore.createMany({data:scoreData});
+   }
+
+   await tx.importJob.update({
+    where:{id},
+    data:{status:'COMMITTED',committedAt:new Date()}
+   });
+
+   await tx.auditLog.create({
+    data:{
+     actorId:actor.id,
+     action:'IMPORT_COMMIT',
+     entityType:'ImportJob',
+     entityId:id,
+     changes:{committedRows:rows.length,skippedInvalidRows:job.errorCount}
+    }
+   });
+  },{maxWait:10000,timeout:60000});
+
+  return {data:{jobId:id,committedRows:rows.length,skippedInvalidRows:job.errorCount}};
+ }
+
 }
