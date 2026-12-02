@@ -11,6 +11,7 @@ import {
 import { EmailDeliveryWorker } from './email-delivery.worker';
 import { NotificationGateway } from './notification.gateway';
 import { DemoPredictionService } from './demo-prediction.service';
+import { ScoreRiskAnalysisService } from './score-risk-analysis.service';
 
 @Module({
   imports: [AuthModule, MlModule],
@@ -23,6 +24,7 @@ import { DemoPredictionService } from './demo-prediction.service';
     EmailDeliveryWorker,
     NotificationGateway,
     DemoPredictionService,
+    ScoreRiskAnalysisService,
   ],
   exports: [NotificationEmailService, NotificationGateway, DemoPredictionService],
 })
