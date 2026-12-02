@@ -89,6 +89,8 @@ export const environmentSchema = Joi.object({
   ML_UNIVERSITY_POLICY_APPROVED: Joi.boolean().default(false),
   /** Must stay false unless a non-synthetic validated/production artifact is approved for student-facing use. */
   ML_PREDICTION_PERSISTENCE_ENABLED: Joi.boolean().default(false),
+  /** Separate from rule-based threshold approval. Training success does not set this. */
+  ML_MODEL_ACTIVATION_APPROVED: Joi.boolean().default(false),
   /**
    * Demo-only: allows Admin to run synthetic ML inference and persist clearly labeled DEMO/SYNTHETIC predictions.
    * Never enables production POST /predictions/generate.
@@ -103,6 +105,11 @@ export const environmentSchema = Joi.object({
   }),
   TEACHER_SELF_REGISTRATION_ENABLED: Joi.boolean().default(false),
   EMAIL_POLICY_APPROVED: Joi.boolean().default(false),
+  /**
+   * University approval of the proposed RULE-ACADEMIC-RISK-v1 bands.
+   * Stays false until that approval is recorded in configuration. Do not set it in code.
+   */
+  ACADEMIC_RISK_THRESHOLDS_APPROVED: Joi.boolean().default(false),
   /** Outbound transport master switch. Still requires EMAIL_POLICY_APPROVED=true to enable. */
   SMTP_ENABLED: Joi.boolean().default(false).when('EMAIL_POLICY_APPROVED', { is: false, then: Joi.valid(false) }),
   /** smtp = Nodemailer (default). brevo = Brevo API. resend = Resend SDK. */

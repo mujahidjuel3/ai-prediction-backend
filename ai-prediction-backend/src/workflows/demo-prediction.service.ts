@@ -164,6 +164,10 @@ export class DemoPredictionService {
     for (const student of students) {
       try {
         const features = await this.buildFeatures(student.id, term.id, student.summaries[0]);
+        if (!features) {
+          errors.push({ studentId: student.id, error: 'No records available' });
+          continue;
+        }
         const result = await this.ml.predict(features);
         if (!result.isSynthetic && result.operatingMode !== 'synthetic_demo') {
           errors.push({ studentId: student.id, error: 'Refused non-synthetic ML result' });
@@ -287,14 +291,15 @@ export class DemoPredictionService {
     studentId: string,
     termId: string,
     summary?: { gpa: Prisma.Decimal | null; attendancePercent: Prisma.Decimal | null; assessmentAverage: Prisma.Decimal | null } | null,
-  ): Promise<FeatureMap> {
+  ): Promise<FeatureMap | null> {
     const attendance = summary?.attendancePercent != null ? Number(summary.attendancePercent) : await this.avgAttendance(studentId, termId);
-    const priorGpa = summary?.gpa != null ? Number(summary.gpa) : 2.5;
+    const priorGpa = summary?.gpa != null ? Number(summary.gpa) : null;
     const assessmentAvg = summary?.assessmentAverage != null ? Number(summary.assessmentAverage) : await this.avgAssessment(studentId, termId);
+    if (attendance === null || priorGpa === null || assessmentAvg === null) return null;
     const quiz = await this.avgAssessmentByKind(studentId, termId, ['QUIZ', 'quiz', 'Quiz']) ?? assessmentAvg;
     const midterm = await this.avgAssessmentByKind(studentId, termId, ['MIDTERM', 'midterm', 'Midterm', 'EXAM']) ?? assessmentAvg;
     const assignment = await this.avgAssessmentByKind(studentId, termId, ['ASSIGNMENT', 'assignment', 'Assignment', 'HOMEWORK']) ?? assessmentAvg;
-    return {
+    const clamped = {
       attendance: this.clamp(attendance, 0, 100),
       prior_gpa: this.clamp(priorGpa, 0, 4),
       quiz_avg: this.clamp(quiz, 0, 100),
@@ -302,26 +307,28 @@ export class DemoPredictionService {
       assignment_avg: this.clamp(assignment, 0, 100),
       assessment_avg: this.clamp(assessmentAvg, 0, 100),
     };
+    if (Object.values(clamped).some((value) => value === null)) return null;
+    return clamped as FeatureMap;
   }
 
-  private async avgAttendance(studentId: string, termId: string): Promise<number> {
+  private async avgAttendance(studentId: string, termId: string): Promise<number | null> {
     const rows = await this.prisma.attendanceRecord.findMany({
       where: { studentId, offering: { termId } },
       select: { status: true },
       take: 500,
     });
-    if (!rows.length) return 75;
+    if (!rows.length) return null;
     const present = rows.filter((r) => r.status === 'PRESENT' || r.status === 'LATE' || r.status === 'EXCUSED').length;
     return (present / rows.length) * 100;
   }
 
-  private async avgAssessment(studentId: string, termId: string): Promise<number> {
+  private async avgAssessment(studentId: string, termId: string): Promise<number | null> {
     const scores = await this.prisma.assessmentScore.findMany({
       where: { studentId, assessment: { offering: { termId } }, score: { not: null } },
       select: { score: true, assessment: { select: { maxScore: true } } },
       take: 200,
     });
-    if (!scores.length) return 65;
+    if (!scores.length) return null;
     const pct = scores.map((s) => (Number(s.score) / Number(s.assessment.maxScore)) * 100);
     return pct.reduce((a, b) => a + b, 0) / pct.length;
   }
@@ -359,8 +366,8 @@ export class DemoPredictionService {
     return Math.min(1, Math.max(0, raw));
   }
 
-  private clamp(value: number, min: number, max: number): number {
-    if (!Number.isFinite(value)) return (min + max) / 2;
+  private clamp(value: number, min: number, max: number): number | null {
+    if (!Number.isFinite(value)) return null;
     return Math.min(max, Math.max(min, value));
   }
 }

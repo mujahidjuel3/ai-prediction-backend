@@ -42,7 +42,7 @@ function setup(options: {
       updateMany: jest.fn(async ({ data }: { data: Record<string, unknown> }) => { row = { ...row, ...data }; return { count: 1 }; }),
       update: jest.fn(async ({ data }: { data: Record<string, unknown> }) => { row = { ...row, ...data }; return row; }),
     },
-    auditLog: { create: jest.fn().mockResolvedValue({ id: 'log' }) },
+    auditLog: { create: jest.fn().mockResolvedValue({ id: 'log' }), findFirst: jest.fn().mockResolvedValue(null) },
   };
   const passKey = options.passKey ?? 'SMTP_PASS';
   const configValues: Record<string, unknown> = {
@@ -188,6 +188,72 @@ describe('NotificationEmailService', () => {
     await expect(context.service.dispatch(notificationId)).rejects.toThrow('Automated alert email is not enabled');
     await expect(context.service.retry(notificationId)).rejects.toThrow('Automated alert email is not enabled');
     expect(context.factory).not.toHaveBeenCalled();
+  });
+
+  it('keeps dispatch blocked for a manually keyed risk alert and sends only through the confirmed path', async () => {
+    const context = setup({ provider: 'resend' });
+    context.setRow({
+      id: deliveryId, notificationId, status: EmailDeliveryStatus.PENDING, attemptCount: 0,
+      providerMessageId: null, lastErrorCode: null, acceptedAt: null,
+      notification: {
+        alertId: 'risk-alert-id',
+        idempotencyKey: 'manual-risk:confirmed-key',
+        title: 'Stored title',
+        message: 'Stored summary',
+        recipient: { email: 'student@example.edu', preference: { email: true } },
+      },
+    });
+    context.prisma.auditLog.findFirst.mockResolvedValue({ id: 'authorization' });
+    await expect(context.service.dispatch(notificationId)).rejects.toThrow('Automated alert email is not enabled');
+    expect(context.resendSend).not.toHaveBeenCalled();
+
+    const accepted = await context.service.dispatchManualConfirmedRiskAlert(notificationId, {
+      subject: 'Academic Sentinel: HIGH academic risk notice',
+      text: 'Rule-based notice',
+      html: '<p>Rule-based notice</p>',
+    });
+    expect(accepted.status).toBe(EmailDeliveryStatus.SMTP_ACCEPTED);
+    expect(accepted.providerMessageId).toBe('resend-message-id');
+    expect(context.resendSend).toHaveBeenCalledTimes(1);
+    expect(context.resendSend).toHaveBeenCalledWith(expect.objectContaining({
+      to: 'student@example.edu',
+      subject: 'Academic Sentinel: HIGH academic risk notice',
+      html: '<p>Rule-based notice</p>',
+    }));
+  });
+
+  it('records a Resend failure for a confirmed risk alert and does not send without the authorization audit', async () => {
+    const context = setup({
+      provider: 'resend',
+      resendSend: jest.fn().mockResolvedValue({ data: null, error: { statusCode: 400, message: 'rejected', name: 'validation_error' } }),
+    });
+    context.setRow({
+      id: deliveryId, notificationId, status: EmailDeliveryStatus.PENDING, attemptCount: 0,
+      providerMessageId: null, lastErrorCode: null, acceptedAt: null,
+      notification: {
+        alertId: 'risk-alert-id',
+        idempotencyKey: 'manual-risk:confirmed-key',
+        title: 'Stored title',
+        message: 'Stored summary',
+        recipient: { email: 'student@example.edu', preference: { email: true } },
+      },
+    });
+    await expect(context.service.dispatchManualConfirmedRiskAlert(notificationId, {
+      subject: 'Academic Sentinel: HIGH academic risk notice',
+      text: 'Rule-based notice',
+      html: '<p>Rule-based notice</p>',
+    })).rejects.toThrow('Automated alert email is not enabled');
+    expect(context.resendSend).not.toHaveBeenCalled();
+
+    context.prisma.auditLog.findFirst.mockResolvedValue({ id: 'authorization' });
+    const failed = await context.service.dispatchManualConfirmedRiskAlert(notificationId, {
+      subject: 'Academic Sentinel: HIGH academic risk notice',
+      text: 'Rule-based notice',
+      html: '<p>Rule-based notice</p>',
+    });
+    expect(failed.status).toBe(EmailDeliveryStatus.FAILED);
+    expect(failed.lastErrorCode).toBe('RESEND_400');
+    expect(context.resendSend).toHaveBeenCalledTimes(1);
   });
 
   describe('Brevo provider', () => {

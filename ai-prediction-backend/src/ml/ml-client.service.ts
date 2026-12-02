@@ -92,6 +92,21 @@ export class MlClientService {
    * Low-level inference call for future gated use. Does not persist predictions.
    * Callers must refuse synthetic results for student-facing risk workflows.
    */
+  async institutionalReadiness(): Promise<unknown> {
+    return this.requestJson<unknown>('GET', '/v1/institutional/readiness', { auth: true });
+  }
+
+  async institutionalPredict(studentId: string, predictionTarget?: string): Promise<unknown> {
+    return this.requestJson<unknown>('POST', '/v1/institutional/predict', {
+      auth: true,
+      payload: predictionTarget ? { studentId, predictionTarget } : { studentId },
+    });
+  }
+
+  async institutionalTrain(): Promise<unknown> {
+    return this.requestJson<unknown>('POST', '/v1/institutional/train', { auth: true, payload: {} });
+  }
+
   async predict(features: Record<string, string | number | null>): Promise<MlPredictionResult> {
     const body = await this.requestJson<{ data: MlPredictionResult }>('POST', '/v1/predict', {
       auth: true,

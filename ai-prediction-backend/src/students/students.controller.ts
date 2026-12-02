@@ -5,7 +5,10 @@ import { CurrentUser, AuthUser } from '../common/decorators/current-user.decorat
 import { Roles } from '../common/decorators/roles.decorator';
 import { PrismaService } from '../prisma/prisma.module';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
+import { excludeSyntheticPredictions } from '../common/institutional-prediction';
 import { pageQuery } from '../common/pagination';
+import { assessmentFacts, attendanceFacts } from './student-academic';
+import { studentListWhere } from './student-list-query';
 
 interface TeacherStudentScope {
   offeringIds: string[];
@@ -19,16 +22,7 @@ export class StudentsController {
   async list(@CurrentUser() actor:AuthUser,@Query('page') p?: string, @Query('pageSize') s?: string, @Query('q') q?: string, @Query('departmentId') departmentId?: string, @Query('status') status?: string, @Query('sort') sort = 'name', @Query('order') order = 'asc') {
     const page = pageQuery(p, s); const allowed = ['name', 'studentNumber', 'createdAt'];
     if (!allowed.includes(sort) || !['asc', 'desc'].includes(order)) throw new BadRequestException('Invalid sort options');
-    // Teachers always see active assigned students. Admins may request ACTIVE (default), INACTIVE, or ALL.
-    let statusFilter: { status?: 'ACTIVE' | 'INACTIVE' } = { status: 'ACTIVE' };
-    if (actor.role === 'ADMIN') {
-      const normalized = (status ?? 'ACTIVE').toUpperCase();
-      if (!['ACTIVE', 'INACTIVE', 'ALL'].includes(normalized)) throw new BadRequestException('status must be ACTIVE, INACTIVE, or ALL');
-      statusFilter = normalized === 'ALL' ? {} : { status: normalized as 'ACTIVE' | 'INACTIVE' };
-    } else if (status && status.toUpperCase() !== 'ACTIVE') {
-      throw new BadRequestException('Teachers may only list active students');
-    }
-    const where = { ...statusFilter, ...(actor.role==='TEACHER'?{enrollments:{some:{status:'ENROLLED' as const,offering:{teacher:{userId:actor.id}}}}}:{}), ...(departmentId ? { departmentId } : {}), ...(q ? { OR: [{ name: { contains: q, mode: 'insensitive' as const } }, { studentNumber: { contains: q, mode: 'insensitive' as const } }] } : {}) };
+    const where = studentListWhere({ role: actor.role, actorId: actor.id, q, departmentId, status });
     const [rows, total] = await this.prisma.$transaction([
       this.prisma.student.findMany({ where, select: { id: true, userId: true, studentNumber: true, name: true, email: true, departmentId: true, department: { select: { id: true, code: true, name: true } }, enrollmentYear: true, status: true }, orderBy: { [sort]: order }, skip: page.skip, take: page.pageSize }),
       this.prisma.student.count({ where }),
@@ -48,18 +42,21 @@ export class StudentsController {
     const scopedAcademicRelations = teacherScope ? {
       enrollments: { where: { offeringId: { in: teacherScope.offeringIds } } },
       summaries: { where: { termId: { in: teacherScope.completeTermIds } } },
-      predictions: { where: { termId: { in: teacherScope.completeTermIds } } },
       alerts: { where: { termId: { in: teacherScope.completeTermIds } } },
     } : {};
+    const offeringLimit = teacherScope ? { offeringId: { in: teacherScope.offeringIds } } : {};
     const student = await this.prisma.student.findUnique({ where: { id }, include: {
       department: true,
       enrollments: { ...scopedAcademicRelations.enrollments, include: { offering: { include: { course: true, term: true } } } },
-      summaries: { ...scopedAcademicRelations.summaries, orderBy: { calculatedAt: 'desc' }, take: 20 },
-      predictions: { ...scopedAcademicRelations.predictions, orderBy: { generatedAt: 'desc' }, take: 20, include: { modelVersion: { select: { version: true, targetDefinition: true } } } },
-      alerts: { ...scopedAcademicRelations.alerts, orderBy: { createdAt: 'desc' }, take: 20 },
+      summaries: { ...scopedAcademicRelations.summaries, orderBy: { calculatedAt: 'desc' }, take: 50, include: { term: { select: { code: true, label: true } } } },
+      courseResults: { where: offeringLimit, orderBy: { calculatedAt: 'desc' }, include: { course: { select: { code: true, name: true, credits: true } }, term: { select: { code: true, label: true } } } },
+      attendance: { where: offeringLimit, orderBy: { sessionDate: 'desc' }, include: { offering: { include: { course: { select: { code: true, name: true } }, term: { select: { code: true, label: true } } } } } },
+      scores: { where: teacherScope ? { assessment: { offeringId: { in: teacherScope.offeringIds } } } : {}, orderBy: { updatedAt: 'desc' }, include: { assessment: { include: { offering: { include: { course: { select: { code: true, name: true } }, term: { select: { code: true, label: true } } } } } } } },
+      predictions: { where: excludeSyntheticPredictions(teacherScope ? { termId: { in: teacherScope.completeTermIds } } : {}), orderBy: { generatedAt: 'desc' }, take: 20, include: { modelVersion: { select: { version: true, targetDefinition: true } } } },
+      alerts: { ...scopedAcademicRelations.alerts, orderBy: { createdAt: 'desc' }, take: 50 },
     } });
     if (!student) throw new (await import('@nestjs/common')).NotFoundException('Student not found');
-    return { data: student };
+    return { data: { ...student, academicFacts: { attendance: attendanceFacts(student.attendance), assessment: assessmentFacts(student.scores) } } };
   }
   @Roles(Role.ADMIN,Role.TEACHER,Role.STUDENT) @Get(':id/records') async records(@Param('id') id: string, @CurrentUser() actor:AuthUser, @Query('termId') termId?: string) {
     let teacherScope: TeacherStudentScope | undefined;

@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { assessmentAverage, attendanceFromStatuses } from './academic-metrics';
 import { PrismaService } from '../prisma/prisma.module';
 
 const CALCULATION_VERSION = 'DEMO-IST-CSE-v2';
@@ -58,14 +59,11 @@ export class AcademicSummaryService {
       }),
     ]);
 
-    const attendanceByGroup = new Map<string, { attended: number; counted: number }>();
+    const attendanceByGroup = new Map<string, string[]>();
     for (const row of attendance) {
       const key = `${row.studentId}|${row.offering.termId}`;
-      const value = attendanceByGroup.get(key) ?? { attended: 0, counted: 0 };
-      if (row.status !== 'EXCUSED') {
-        value.counted += 1;
-        if (row.status === 'PRESENT' || row.status === 'LATE') value.attended += 1;
-      }
+      const value = attendanceByGroup.get(key) ?? [];
+      value.push(row.status);
       attendanceByGroup.set(key, value);
     }
 
@@ -87,23 +85,13 @@ export class AcademicSummaryService {
 
     await this.prisma.$transaction(async (tx) => {
       for (const [key, group] of groups) {
-        const a = attendanceByGroup.get(key);
+        const attendanceMetric = attendanceFromStatuses(attendanceByGroup.get(key) ?? []);
         const s = scoresByGroup.get(key) ?? [];
-
-        const attendancePercent =
-          a && a.counted > 0 ? (a.attended / a.counted) * 100 : null;
-
-        let assessmentAverage: number | null = null;
-        if (s.length) {
-          const hasCompleteWeights = s.every((item) => item.weight > 0);
-          const totalWeight = s.reduce((sum, item) => sum + item.weight, 0);
-          assessmentAverage = hasCompleteWeights && totalWeight > 0
-            ? s.reduce((sum, item) => sum + item.percent * item.weight, 0) / totalWeight
-            : s.reduce((sum, item) => sum + item.percent, 0) / s.length;
-        }
+        const attendancePercent = attendanceMetric.percent;
+        const assessmentAverageValue = assessmentAverage(s);
 
         if (attendancePercent !== null) attendanceCalculated += 1;
-        if (assessmentAverage !== null) assessmentCalculated += 1;
+        if (assessmentAverageValue !== null) assessmentCalculated += 1;
 
         await tx.academicSummary.upsert({
           where: {
@@ -117,13 +105,13 @@ export class AcademicSummaryService {
             ...group,
             gpa: null,
             attendancePercent: attendancePercent === null ? null : new Prisma.Decimal(attendancePercent.toFixed(2)),
-            assessmentAverage: assessmentAverage === null ? null : new Prisma.Decimal(assessmentAverage.toFixed(2)),
+            assessmentAverage: assessmentAverageValue === null ? null : new Prisma.Decimal(assessmentAverageValue.toFixed(2)),
             calculationVersion: CALCULATION_VERSION,
           },
           update: {
             gpa: null,
             attendancePercent: attendancePercent === null ? null : new Prisma.Decimal(attendancePercent.toFixed(2)),
-            assessmentAverage: assessmentAverage === null ? null : new Prisma.Decimal(assessmentAverage.toFixed(2)),
+            assessmentAverage: assessmentAverageValue === null ? null : new Prisma.Decimal(assessmentAverageValue.toFixed(2)),
             calculatedAt: new Date(),
           },
         });

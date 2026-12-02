@@ -1,4 +1,4 @@
-import { BadRequestException, Body, ConflictException, Controller, Get, Headers, NotFoundException, Param, Post, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, Get, Headers, NotFoundException, Param, Post, Query, UseGuards } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import { AttendanceStatus, Prisma, Role } from '@prisma/client';
 import { IsBoolean, IsOptional, IsString, MaxLength } from 'class-validator';
@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { CurrentUser, AuthUser } from '../common/decorators/current-user.decorator';
 import { Roles } from '../common/decorators/roles.decorator';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
+import { pageQuery } from '../common/pagination';
 import { PrismaService } from '../prisma/prisma.module';
 import { parseCsv } from './csv';
 import {
@@ -97,6 +98,8 @@ export class ImportsController{
   const scoreRows=preliminary.flatMap(r=>r.normalized?.kind==='score'?[r.normalized]:[]);const scorePairs=scoreRows.flatMap(v=>{const assessment=assessmentMap.get(`${v.offeringId}|${v.assessmentName!.toLowerCase()}`);return assessment?[{assessmentId:assessment.id,studentId:v.studentId}]:[];});const oldScores=scorePairs.length?await this.prisma.assessmentScore.findMany({where:{OR:scorePairs},select:{assessmentId:true,studentId:true}}):[];const oldScoreKeys=new Set(oldScores.map(s=>`${s.assessmentId}|${s.studentId}`));for(const r of preliminary){const v=r.normalized;if(!v||v.kind!=='score')continue;const assessment=assessmentMap.get(`${v.offeringId}|${v.assessmentName!.toLowerCase()}`);if(assessment&&oldScoreKeys.has(`${assessment.id}|${v.studentId}`)){r.errors.push('Assessment score already exists; import will not overwrite it');r.normalized=null;}}
   const valid=preliminary.flatMap(r=>r.normalized&&r.errors.length===0?[r.normalized]:[]);const normalizedErrors=preliminary.flatMap(r=>r.errors.map(message=>({rowNumber:r.line,message})));const job=await this.prisma.importJob.create({data:{createdById:actor.id,idempotencyKey:key,fileSha256:hash,totalRows:raw.length,validRows:valid.length,errorCount:normalizedErrors.length,payload:valid as unknown as Prisma.InputJsonValue,errors:{create:normalizedErrors.map(e=>({rowNumber:e.rowNumber,message:e.message}))}}});await this.prisma.auditLog.create({data:{actorId:actor.id,action:'IMPORT_PREVIEW',entityType:'ImportJob',entityId:job.id,changes:{totalRows:raw.length,validRows:valid.length,errorCount:normalizedErrors.length,fileSha256:hash}}});return{data:{jobId:job.id,totalRows:raw.length,validRows:valid.length,errorCount:normalizedErrors.length,rows:preliminary.map(r=>({line:r.line,valid:r.errors.length===0,errors:r.errors}))}};
  }
+ @Get('jobs') async jobs(@CurrentUser() actor:AuthUser,@Query('page') p?:string,@Query('pageSize') s?:string){const pg=pageQuery(p,s);const where={createdById:actor.id};const [data,total]=await this.prisma.$transaction([this.prisma.importJob.findMany({where,skip:pg.skip,take:pg.pageSize,orderBy:{createdAt:'desc'},select:{id:true,status:true,totalRows:true,validRows:true,errorCount:true,createdAt:true,committedAt:true}}),this.prisma.importJob.count({where})]);return{data,meta:{page:pg.page,pageSize:pg.pageSize,total,totalPages:Math.ceil(total/pg.pageSize)}};}
+ @Get('academic-records/template') template(){return { data: { filename: 'academic-records-template.csv', csv: `${REQUIRED.join(',')}\n` } }; }
  @Get(':id') async getJob(@Param('id') id:string,@CurrentUser() actor:AuthUser){const job=await this.prisma.importJob.findFirst({where:{id,createdById:actor.id},include:{errors:{orderBy:{rowNumber:'asc'}}},omit:{payload:true}});if(!job)throw new NotFoundException('Import job not found');return{data:job};}
 
  @Post(':id/commit')

@@ -104,6 +104,48 @@ export class NotificationEmailService {
       await this.recordDeliveryLog(notificationId, 'EMAIL_ALERT_BLOCKED', { reason: 'automated_ml_risk_alert_disabled' });
       throw new ConflictException('Automated alert email is not enabled');
     }
+    return this.deliverPrepared(delivery, explicitRetry);
+  }
+
+  /**
+   * Manual student risk-alert send. Refuses unless this notification was
+   * authorized by an admin confirmation audit and is outside the worker queue.
+   * dispatch() and retry() still block every alert-linked notification.
+   */
+  async dispatchManualConfirmedRiskAlert(notificationId: string, content: { subject: string; text: string; html: string }) {
+    const delivery = await this.prisma.notificationEmailDelivery.findUnique({
+      where: { notificationId },
+      include: { notification: { include: { recipient: { include: { preference: true } } } } },
+    });
+    if (!delivery) throw new NotFoundException('Email delivery record not found');
+    const confirmed = delivery.notification.alertId
+      && delivery.notification.idempotencyKey?.startsWith('manual-risk:')
+      && await this.prisma.auditLog.findFirst({
+        where: { action: 'MANUAL_RISK_ALERT_EMAIL_AUTHORIZED', entityType: 'Notification', entityId: notificationId },
+        select: { id: true },
+      });
+    if (!confirmed) {
+      await this.recordDeliveryLog(notificationId, 'EMAIL_ALERT_BLOCKED', { reason: 'manual_risk_alert_not_confirmed' });
+      throw new ConflictException('Automated alert email is not enabled');
+    }
+    return this.deliverPrepared(delivery, false, content);
+  }
+
+  private async deliverPrepared(
+    delivery: {
+      id: string;
+      notificationId: string;
+      status: EmailDeliveryStatus;
+      attemptCount: number;
+      providerMessageId: string | null;
+      lastErrorCode: string | null;
+      acceptedAt: Date | null;
+      notification: { title: string; message: string; recipient: { email: string; preference: { email: boolean } | null } };
+    },
+    explicitRetry: boolean,
+    content?: { subject: string; text: string; html: string },
+  ) {
+    const notificationId = delivery.notificationId;
     if (delivery.status === EmailDeliveryStatus.SMTP_ACCEPTED || delivery.status === EmailDeliveryStatus.SENDING) {
       await this.recordDeliveryLog(notificationId, 'EMAIL_DISPATCH_SKIPPED', {
         status: delivery.status,
@@ -140,10 +182,16 @@ export class NotificationEmailService {
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       await this.prisma.notificationEmailDelivery.update({ where: { id: delivery.id }, data: { attemptCount: attempt } });
       try {
-        const payload = {
-          to: recipient.email,
+        const prepared = content ?? {
           subject: delivery.notification.title,
           text: delivery.notification.message,
+          html: this.toSafeHtml(delivery.notification.message),
+        };
+        const payload = {
+          to: recipient.email,
+          subject: prepared.subject,
+          text: prepared.text,
+          html: prepared.html,
         };
         const providerMessageId = provider === 'resend'
           ? await this.sendViaResend(payload)
@@ -226,7 +274,7 @@ export class NotificationEmailService {
     }
   }
 
-  private async sendViaSmtp(input: { to: string; subject: string; text: string }) {
+  private async sendViaSmtp(input: { to: string; subject: string; text: string; html: string }) {
     const transporter = this.createTransport({
       host: this.config.getOrThrow<string>('SMTP_HOST'),
       port: this.config.getOrThrow<number>('SMTP_PORT'),
@@ -241,6 +289,7 @@ export class NotificationEmailService {
       to: input.to,
       subject: input.subject,
       text: input.text,
+      html: input.html,
     });
     if (!result.accepted?.length) {
       throw new ProviderSendError('EADDRESSREJECTED', 'SMTP did not accept the recipient', false);
@@ -248,7 +297,7 @@ export class NotificationEmailService {
     return result.messageId;
   }
 
-  private async sendViaBrevo(input: { to: string; subject: string; text: string }) {
+  private async sendViaBrevo(input: { to: string; subject: string; text: string; html: string }) {
     const apiKey = this.config.get<string>('BREVO_API_KEY');
     const senderEmail = this.config.get<string>('BREVO_SENDER_EMAIL');
     if (!apiKey || !senderEmail) {
@@ -273,7 +322,7 @@ export class NotificationEmailService {
           to: [{ email: input.to }],
           subject: input.subject,
           textContent: input.text,
-          htmlContent: this.toSafeHtml(input.text),
+          htmlContent: input.html,
         }),
         signal: controller.signal,
       });
@@ -321,7 +370,7 @@ export class NotificationEmailService {
     return typeof messageId === 'string' && messageId.trim() ? messageId.trim() : null;
   }
 
-  private async sendViaResend(input: { to: string; subject: string; text: string }) {
+  private async sendViaResend(input: { to: string; subject: string; text: string; html: string }) {
     const apiKey = this.config.get<string>('RESEND_API_KEY');
     if (!apiKey) {
       throw new ProviderSendError('RESEND_CONFIG', 'Resend configuration is incomplete', false);
@@ -338,7 +387,7 @@ export class NotificationEmailService {
         to: input.to,
         subject: input.subject,
         text: input.text,
-        html: this.toSafeHtml(input.text),
+        html: input.html,
       });
     } catch (cause) {
       if (cause instanceof Error && (cause.name === 'AbortError' || /timeout|aborted/i.test(cause.message))) {

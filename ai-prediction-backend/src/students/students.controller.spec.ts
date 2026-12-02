@@ -42,12 +42,20 @@ describe('StudentsController teacher resource scope', () => {
     const result = await controller.detail(studentId, teacher);
 
     expect(result.data.enrollments).toEqual([permittedEnrollment]);
+    expect(result.data.academicFacts.attendance.attendancePercent).toBeNull();
+    expect(result.data.academicFacts.assessment.meanPercent).toBeNull();
+    expect(result.data.academicFacts.attendance.recordedSessions).toBe(0);
     expect(prisma.student.findUnique).toHaveBeenCalledWith(expect.objectContaining({
       where: { id: studentId },
       include: expect.objectContaining({
         enrollments: expect.objectContaining({ where: { offeringId: { in: [offeringA] } } }),
         summaries: expect.objectContaining({ where: { termId: { in: [] } } }),
-        predictions: expect.objectContaining({ where: { termId: { in: [] } } }),
+        predictions: expect.objectContaining({
+          where: expect.objectContaining({
+            termId: { in: [] },
+            NOT: expect.objectContaining({ OR: expect.any(Array) }),
+          }),
+        }),
         alerts: expect.objectContaining({ where: { termId: { in: [] } } }),
       }),
     }));
@@ -84,7 +92,15 @@ describe('StudentsController teacher resource scope', () => {
     prisma.student.findUnique.mockResolvedValue(adminDetail);
     const controller = new StudentsController(prisma as never);
 
-    await expect(controller.detail(studentId, admin)).resolves.toEqual({ data: adminDetail });
+    await expect(controller.detail(studentId, admin)).resolves.toEqual({
+      data: {
+        ...adminDetail,
+        academicFacts: {
+          attendance: { recordedSessions: 0, presentOrLate: null, absent: null, excused: null, attendancePercent: null },
+          assessment: { recordedScores: 0, ungradedScores: 0, meanPercent: null },
+        },
+      },
+    });
     expect(prisma.courseOffering.findMany).not.toHaveBeenCalled();
     const query = prisma.student.findUnique.mock.calls[0][0];
     expect(query.include.enrollments).not.toHaveProperty('where');

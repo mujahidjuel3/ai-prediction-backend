@@ -55,4 +55,26 @@ describe('DemoPredictionService', () => {
     expect(summary.totalStudents).toBe(3);
     expect(summary.disclaimer).toMatch(/DEMO \/ SYNTHETIC/);
   });
+
+  it('does not invent attendance, assessment, or GPA when source records are missing', async () => {
+    config.get.mockImplementation((key: string) => key === 'DEMO_PREDICTION_ENABLED' || key === 'ML_INTEGRATION_ENABLED');
+    ml.probe.mockResolvedValue({
+      reachable: true,
+      ready: { modelAvailable: true, isSynthetic: true, operatingMode: 'synthetic_demo', status: 'ready', modelVersion: 'synthetic-demo' },
+    });
+    ml.getModelMetadata.mockResolvedValue({ modelVersion: 'synthetic-demo', modelSha256: 'a'.repeat(64) });
+    prisma.academicTerm.findFirst.mockResolvedValue({ id: 'term-1', code: 'T', label: 'Term' });
+    prisma.student.findMany.mockResolvedValue([{ id: 'student-1', studentNumber: 'S1', name: 'Student', summaries: [] }]);
+    prisma.modelVersion.upsert.mockResolvedValue({ id: 'model-1', version: 'synthetic-demo' });
+    prisma.modelVersion.updateMany.mockResolvedValue({ count: 0 });
+    prisma.attendanceRecord.findMany.mockResolvedValue([]);
+    prisma.assessmentScore.findMany.mockResolvedValue([]);
+    prisma.auditLog.create.mockResolvedValue({ id: 'log' });
+    const service = new DemoPredictionService(prisma as never, ml as never, config as never);
+    const result = await service.generateDemoPredictions('actor');
+    expect(ml.predict).not.toHaveBeenCalled();
+    expect(prisma.prediction.create).not.toHaveBeenCalled();
+    expect(result.createdCount).toBe(0);
+    expect(result.errors).toEqual([{ studentId: 'student-1', error: 'No records available' }]);
+  });
 });

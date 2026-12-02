@@ -222,6 +222,7 @@ describe('AppModule authentication wiring', () => {
         course: { count: jest.fn().mockResolvedValue(0) },
         courseOffering: { count: jest.fn().mockResolvedValue(0) },
         riskAlert: { count: jest.fn().mockResolvedValue(0) },
+        academicSummary: { count: jest.fn().mockResolvedValue(0) },
       };
       const testingModule = await Test.createTestingModule({ imports: [AppModule] })
         .overrideProvider(PrismaService)
@@ -278,7 +279,13 @@ describe('AppModule authentication wiring', () => {
         .get('/api/v1/dashboard/summary')
         .set('Cookie', `access_token=${token}`)
         .expect(200)
-        .expect(({ body }) => expect(body.data).toMatchObject({ students: 0, departments: 0, teachers: 0, courses: 0, offerings: 0 }));
+        .expect(({ body }) => {
+          expect(body.data).toMatchObject({ students: 0, departments: 0, teachers: 0, courses: 0, offerings: 0 });
+          expect(typeof body.data.academicSummaries).toBe('number');
+          expect(body.data).not.toHaveProperty('demoData');
+          expect(body.data).not.toHaveProperty('demoRiskCounts');
+          expect(body.data).not.toHaveProperty('demoDisclaimer');
+        });
     });
 
     it('accepts canonical pagination parameters and rejects duplicated query keys', async () => {
