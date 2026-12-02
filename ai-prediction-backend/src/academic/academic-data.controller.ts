@@ -8,14 +8,14 @@ import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { AcademicDataService } from './academic-data.service';
 
 class EnrollmentStatusDto { @IsEnum(EnrollmentStatus) status!: EnrollmentStatus; }
-class CourseResultDto {
+export class CourseResultDto {
   @IsUUID() enrollmentId!: string;
   @IsOptional() @IsNumber() @Min(0) @Max(100) percentage?: number;
   @IsOptional() @IsString() @MaxLength(4) letterGrade?: string;
   @IsOptional() @IsNumber() @Min(0) @Max(4) gradePoint?: number;
   @IsOptional() @IsBoolean() confirmReplace?: boolean;
 }
-class SummaryDto {
+export class SummaryDto {
   @IsUUID() studentId!: string;
   @IsUUID() termId!: string;
   @IsOptional() @IsNumber() @Min(0) @Max(4) gpa?: number;
