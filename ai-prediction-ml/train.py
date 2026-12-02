@@ -82,13 +82,30 @@ def validate_and_report(args: argparse.Namespace, frame: pd.DataFrame) -> dict[s
 def split(frame: pd.DataFrame, args: argparse.Namespace, y: np.ndarray):
     indices = np.arange(len(frame))
     if args.time_column:
-        order = frame[args.time_column].sort_values(kind="stable").index.to_numpy()
-        cut = int(len(order) * (1 - args.test_size))
-        if cut <= 0 or cut >= len(order):
+        time_values = frame[args.time_column]
+
+        if time_values.isna().any():
+            raise ValueError("Time column cannot contain missing values")
+
+        periods = time_values.drop_duplicates().sort_values(kind="stable").to_numpy()
+
+        if len(periods) < 2:
+            raise ValueError("Temporal split requires at least two unique time periods")
+
+        cut = int(len(periods) * (1 - args.test_size))
+
+        if cut <= 0 or cut >= len(periods):
             raise ValueError("Invalid temporal test split")
-        train_idx, test_idx = order[:cut], order[cut:]
+
+        train_periods = periods[:cut]
+        test_periods = periods[cut:]
+
+        train_idx = np.flatnonzero(time_values.isin(train_periods).to_numpy())
+        test_idx = np.flatnonzero(time_values.isin(test_periods).to_numpy())
+
         if len(np.unique(y[train_idx])) < 2 or len(np.unique(y[test_idx])) < 2:
             raise ValueError("Temporal split must contain both target classes in train and test")
+
         return train_idx, test_idx, "temporal_holdout"
     if args.student_column:
         groups = frame[args.student_column].astype(str).to_numpy()
