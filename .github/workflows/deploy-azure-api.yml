@@ -1,0 +1,171 @@
+# Production Azure deploy for NestJS API (academic-sentinel-api).
+# Does NOT run on feature branches. Requires GitHub Environment "production"
+# protection rules (required reviewers) before any job with environment: production runs.
+# Never echoes DATABASE_URL, DIRECT_URL, JWT, email keys, or other secrets.
+name: Deploy API to Azure App Service
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "ai-prediction-backend/**"
+      - ".github/workflows/deploy-azure-api.yml"
+      - ".github/workflows/deploy-backend-ghcr.yml"
+
+concurrency:
+  group: azure-api-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+env:
+  AZURE_RESOURCE_GROUP: rg-academic-sentinel
+  AZURE_API_WEBAPP_NAME: academic-sentinel-api
+  IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/academic-sentinel-api
+
+jobs:
+  build-and-push:
+    name: Build and publish API image
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+      image_ref: ${{ steps.meta.outputs.image_ref }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set image coordinates
+        id: meta
+        run: |
+          set -euo pipefail
+          owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          tag="${{ github.sha }}"
+          image="ghcr.io/${owner}/academic-sentinel-api"
+          echo "owner=${owner}" >> "$GITHUB_OUTPUT"
+          echo "image_tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "image_ref=${image}:${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push NestJS API image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./ai-prediction-backend
+          file: ./ai-prediction-backend/Dockerfile
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image_ref }}
+            ghcr.io/${{ steps.meta.outputs.owner }}/academic-sentinel-api:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  migrate:
+    name: Prisma migrate deploy (controlled)
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    environment: production
+    defaults:
+      run:
+        working-directory: ai-prediction-backend
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ai-prediction-backend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma Client
+        run: npx prisma generate
+
+      - name: Run prisma migrate deploy
+        # Fail closed: do not proceed to App Service image update if migrate fails.
+        # Secrets are passed only via env; never print connection strings.
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DATABASE_URL:-}" ] || [ -z "${DIRECT_URL:-}" ]; then
+            echo "DATABASE_URL and DIRECT_URL secrets are required for migrate deploy."
+            exit 1
+          fi
+          echo "Starting prisma migrate deploy (connection details redacted)."
+          if ! npx prisma migrate deploy; then
+            echo "Prisma migrate deploy failed. Aborting Azure App Service image update."
+            exit 1
+          fi
+          echo "Prisma migrate deploy completed successfully."
+
+  deploy:
+    name: Deploy API container to Azure
+    needs: [build-and-push, migrate]
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy container image to App Service
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ env.AZURE_API_WEBAPP_NAME }}
+          resource-group-name: ${{ env.AZURE_RESOURCE_GROUP }}
+          images: ${{ needs.build-and-push.outputs.image_ref }}
+
+      - name: Smoke-test API health endpoints
+        env:
+          API_HEALTHCHECK_BASE_URL: ${{ vars.API_HEALTHCHECK_BASE_URL }}
+        run: |
+          set -euo pipefail
+          base="${API_HEALTHCHECK_BASE_URL:-}"
+          if [ -z "$base" ]; then
+            echo "GitHub variable API_HEALTHCHECK_BASE_URL is required (public HTTPS API origin, no secrets)."
+            exit 1
+          fi
+          base="${base%/}"
+          echo "Checking ${base}/api/v1/health/live"
+          for i in $(seq 1 30); do
+            if curl -fsS "${base}/api/v1/health/live" | tee /tmp/api-live.json; then
+              break
+            fi
+            sleep 5
+          done
+          python - <<'PY'
+          import json
+          live = json.loads(open("/tmp/api-live.json", encoding="utf-8").read())
+          status = live.get("data", {}).get("status") if isinstance(live.get("data"), dict) else live.get("status")
+          assert status == "ok", live
+          print("live ok")
+          PY
+          echo "Checking ${base}/api/v1/health/ready"
+          curl -fsS "${base}/api/v1/health/ready" | tee /tmp/api-ready.json
+          python - <<'PY'
+          import json
+          ready = json.loads(open("/tmp/api-ready.json", encoding="utf-8").read())
+          status = ready.get("data", {}).get("status") if isinstance(ready.get("data"), dict) else ready.get("status")
+          assert status == "ready", ready
+          print("ready ok")
+          PY

@@ -1,5 +1,6 @@
 # Build and publish the NestJS API image to GitHub Container Registry.
 # Does not deploy to Azure and does not run database migrations.
+# Production Azure deploy (OIDC + migrate + smoke) lives in deploy-azure-api.yml.
 name: Publish backend image to GHCR
 
 on:

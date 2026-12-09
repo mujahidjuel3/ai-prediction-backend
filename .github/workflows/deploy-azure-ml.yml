@@ -1,0 +1,185 @@
+# Production Azure deploy for FastAPI ML service.
+# Target App Service name MUST come from GitHub variable AZURE_ML_WEBAPP_NAME
+# (existing Azure resource). This workflow will not invent an ML host name.
+# Requires GitHub Environment "production" protection (required reviewers).
+# Never prints ML_SERVICE_TOKEN or other secrets.
+name: Deploy ML to Azure App Service
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "ai-prediction-ml/**"
+      - ".github/workflows/deploy-azure-ml.yml"
+      - ".github/workflows/deploy-ml-ghcr.yml"
+
+concurrency:
+  group: azure-ml-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+env:
+  AZURE_RESOURCE_GROUP: rg-academic-sentinel
+
+jobs:
+  build-test-push:
+    name: Test, smoke, and publish ML image
+    runs-on: ubuntu-latest
+    outputs:
+      image_ref: ${{ steps.meta.outputs.image_ref }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run ML unit tests
+        working-directory: ai-prediction-ml
+        run: |
+          set -euo pipefail
+          pip install -r requirements.txt
+          python -m py_compile app/main.py train.py
+          python -m pytest -q
+
+      - name: Set image coordinates
+        id: meta
+        run: |
+          set -euo pipefail
+          owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          tag="${{ github.sha }}"
+          image="ghcr.io/${owner}/academic-sentinel-ml"
+          echo "owner=${owner}" >> "$GITHUB_OUTPUT"
+          echo "image_ref=${image}:${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build ML image for local smoke
+        uses: docker/build-push-action@v6
+        with:
+          context: ./ai-prediction-ml
+          file: ./ai-prediction-ml/Dockerfile
+          load: true
+          push: false
+          tags: academic-sentinel-ml:smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke-test image readiness (synthetic_demo labels only)
+        run: |
+          set -euo pipefail
+          docker run -d --name ml-smoke \
+            -e ML_SERVICE_TOKEN=ci-smoke-token-32chars-minimum-xx \
+            -e ML_OPERATING_MODE=synthetic_demo \
+            -p 8000:8000 \
+            academic-sentinel-ml:smoke
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/health/ready | tee /tmp/ml-ready.json; then
+              break
+            fi
+            sleep 2
+          done
+          python - <<'PY'
+          import json
+          ready = json.loads(open("/tmp/ml-ready.json", encoding="utf-8").read())
+          assert ready.get("status") == "ready", ready
+          assert ready.get("modelAvailable") is True, ready
+          assert ready.get("isSynthetic") is True, ready
+          assert ready.get("operatingMode") == "synthetic_demo", ready
+          print("pre-deploy image smoke ok", ready.get("modelVersion"))
+          PY
+          docker rm -f ml-smoke
+
+      - name: Publish ML image to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: ./ai-prediction-ml
+          file: ./ai-prediction-ml/Dockerfile
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image_ref }}
+            ghcr.io/${{ steps.meta.outputs.owner }}/academic-sentinel-ml:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: Deploy ML container to existing Azure target
+    needs: build-test-push
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Require existing ML App Service variable
+        env:
+          AZURE_ML_WEBAPP_NAME: ${{ vars.AZURE_ML_WEBAPP_NAME }}
+        run: |
+          set -euo pipefail
+          if [ -z "${AZURE_ML_WEBAPP_NAME:-}" ]; then
+            echo "AZURE_ML_WEBAPP_NAME is not set."
+            echo "Set this GitHub Actions variable to your EXISTING Azure App Service name for ML."
+            echo "This workflow will not invent an ML hosting target."
+            exit 1
+          fi
+          echo "Using existing ML App Service name from repository/environment variable (value not required in logs beyond confirmation length)."
+          echo "AZURE_ML_WEBAPP_NAME length=${#AZURE_ML_WEBAPP_NAME}"
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy container image to existing ML App Service
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ vars.AZURE_ML_WEBAPP_NAME }}
+          resource-group-name: ${{ env.AZURE_RESOURCE_GROUP }}
+          images: ${{ needs.build-test-push.outputs.image_ref }}
+
+      - name: Smoke-test ML health endpoints
+        env:
+          ML_HEALTHCHECK_BASE_URL: ${{ vars.ML_HEALTHCHECK_BASE_URL }}
+        run: |
+          set -euo pipefail
+          base="${ML_HEALTHCHECK_BASE_URL:-}"
+          if [ -z "$base" ]; then
+            echo "GitHub variable ML_HEALTHCHECK_BASE_URL is required (private or public HTTPS ML origin)."
+            exit 1
+          fi
+          base="${base%/}"
+          echo "Checking ${base}/health/live"
+          for i in $(seq 1 30); do
+            if curl -fsS "${base}/health/live" | tee /tmp/ml-live.json; then
+              break
+            fi
+            sleep 5
+          done
+          python - <<'PY'
+          import json
+          live = json.loads(open("/tmp/ml-live.json", encoding="utf-8").read())
+          assert live.get("status") == "ok", live
+          print("ml live ok")
+          PY
+          echo "Checking ${base}/health/ready"
+          curl -fsS "${base}/health/ready" | tee /tmp/ml-ready-prod.json
+          python - <<'PY'
+          import json
+          ready = json.loads(open("/tmp/ml-ready-prod.json", encoding="utf-8").read())
+          assert ready.get("status") in ("ready", "model_required"), ready
+          print("ml ready status:", ready.get("status"), "operatingMode:", ready.get("operatingMode"))
+          PY

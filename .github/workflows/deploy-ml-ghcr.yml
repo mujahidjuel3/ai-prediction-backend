@@ -1,3 +1,5 @@
+# Build/test/smoke/publish ML image to GHCR only.
+# Production Azure deploy to an EXISTING ML App Service is deploy-azure-ml.yml.
 name: Publish Academic Sentinel ML image
 
 on:
@@ -60,7 +62,66 @@ jobs:
             type=raw,value=latest
             type=sha,format=long,prefix=
 
-      - name: Build and publish ML image
+      - name: Build ML image for local smoke
+        uses: docker/build-push-action@v6
+        with:
+          context: ./ai-prediction-ml
+          file: ./ai-prediction-ml/Dockerfile
+          load: true
+          push: false
+          tags: academic-sentinel-ml:smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke-test synthetic_demo artifacts in image
+        run: |
+          set -euo pipefail
+          docker run -d --name ml-smoke \
+            -e ML_SERVICE_TOKEN=ci-smoke-token-32chars-minimum-xx \
+            -e ML_OPERATING_MODE=synthetic_demo \
+            -p 8000:8000 \
+            academic-sentinel-ml:smoke
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/health/ready | tee /tmp/ml-ready.json; then
+              break
+            fi
+            sleep 2
+          done
+          python - <<'PY'
+          import json
+          ready = json.loads(open("/tmp/ml-ready.json", encoding="utf-8").read())
+          assert ready.get("status") == "ready", ready
+          assert ready.get("modelAvailable") is True, ready
+          assert ready.get("isSynthetic") is True, ready
+          assert ready.get("operatingMode") == "synthetic_demo", ready
+          assert ready.get("artifactOperatingMode") == "synthetic_demo", ready
+          print("smoke ready ok", ready.get("modelVersion"))
+          PY
+          curl -fsS -X POST http://127.0.0.1:8000/v1/predict \
+            -H "Content-Type: application/json" \
+            -H "X-ML-Service-Token: ci-smoke-token-32chars-minimum-xx" \
+            -d '{"features":{"attendance":0.85,"prior_gpa":3.1,"quiz_avg":70,"midterm":65,"assignment_avg":72,"assessment_avg":68}}' \
+            | tee /tmp/ml-predict.json
+          python - <<'PY'
+          import json
+          body = json.loads(open("/tmp/ml-predict.json", encoding="utf-8").read())["data"]
+          assert body.get("isSynthetic") is True, body
+          assert body.get("operatingMode") == "synthetic_demo", body
+          assert "prediction" in body, body
+          print("smoke predict ok", body.get("modelVersion"))
+          PY
+          code=$(curl -sS -o /tmp/ml-inst.json -w "%{http_code}" -X POST http://127.0.0.1:8000/v1/institutional/train \
+            -H "X-ML-Service-Token: ci-smoke-token-32chars-minimum-xx")
+          test "$code" = "409"
+          python - <<'PY'
+          import json
+          detail = json.loads(open("/tmp/ml-inst.json", encoding="utf-8").read())["detail"]
+          assert detail.get("code") == "INSUFFICIENT_DATA", detail
+          print("smoke institutional refusal ok")
+          PY
+          docker rm -f ml-smoke
+
+      - name: Publish ML image to GHCR
         uses: docker/build-push-action@v6
         with:
           context: ./ai-prediction-ml
