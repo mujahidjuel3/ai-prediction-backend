@@ -148,11 +148,110 @@ describe('InstitutionController Student/Teacher account linking', () => {
     expect(tx.user.update).not.toHaveBeenCalled();
   });
 
-  it('preserves the existing self-demotion guard', async () => {
-    const { controller, prisma } = setup();
+  it('blocks self-role changes including self-demotion', async () => {
+    const tx = {
+      user: {
+        findUnique: jest.fn().mockResolvedValue({ id: 'admin-1', role: 'ADMIN', student: null, teacher: null }),
+        update: jest.fn(),
+      },
+    };
+    const { controller } = setup(tx);
 
     await expect(controller.updateUser('admin-1', { role: 'STUDENT' as never }, { id: 'admin-1', email: 'admin@example.test', role: 'ADMIN' }))
       .rejects.toBeInstanceOf(ConflictException);
-    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(tx.user.update).not.toHaveBeenCalled();
+  });
+});
+
+describe('InstitutionController privileged role policy', () => {
+  const adminActor = { id: 'admin-1', email: 'admin@example.test', role: 'ADMIN' as const };
+
+  function userController(txOverrides: Record<string, unknown> = {}) {
+    const tx = {
+      user: {
+        findUnique: jest.fn(),
+        update: jest.fn().mockResolvedValue({ id: 'user-2', email: 'teacher@example.test', name: 'Teacher', role: 'TEACHER', status: 'ACTIVE', createdAt: new Date() }),
+        create: jest.fn(),
+      },
+      student: { update: jest.fn() },
+      teacher: { update: jest.fn() },
+      ...txOverrides,
+    };
+    const prisma = {
+      user: { create: jest.fn().mockResolvedValue({ id: 'user-new', email: 'new@example.test', name: 'New', role: 'TEACHER', status: 'ACTIVE', createdAt: new Date() }) },
+      $transaction: jest.fn(async (work: (client: Prisma.TransactionClient) => Promise<unknown>) => work(tx as never)),
+    };
+    return { controller: new InstitutionController(prisma as never), prisma, tx };
+  }
+
+  it('refuses creating an ADMIN account through POST /users', async () => {
+    const { controller, prisma } = userController();
+    await expect(controller.createUser({
+      email: 'new-admin@example.test',
+      name: 'New Admin',
+      role: 'ADMIN' as never,
+      initialPassword: 'local-temporary-passphrase',
+    })).rejects.toBeInstanceOf(ForbiddenException);
+    expect(prisma.user.create).not.toHaveBeenCalled();
+  });
+
+  it('allows creating a TEACHER account in non-production through POST /users', async () => {
+    const previous = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'development';
+    try {
+      const { controller, prisma } = userController();
+      const result = await controller.createUser({
+        email: 'teacher@example.test',
+        name: 'Teacher',
+        role: 'TEACHER' as never,
+        initialPassword: 'local-temporary-passphrase',
+      });
+      expect(result.data.role).toBe('TEACHER');
+      expect(prisma.user.create).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({ role: 'TEACHER' }),
+      }));
+    } finally {
+      process.env.NODE_ENV = previous;
+    }
+  });
+
+  it('refuses promoting a TEACHER to ADMIN through PATCH /users/:id', async () => {
+    const { controller, tx } = userController({
+      user: {
+        findUnique: jest.fn().mockResolvedValue({ id: 'user-2', role: 'TEACHER', student: null, teacher: null }),
+        update: jest.fn(),
+      },
+    });
+    await expect(controller.updateUser('user-2', { role: 'ADMIN' as never }, adminActor))
+      .rejects.toBeInstanceOf(ForbiddenException);
+    expect(tx.user.update).not.toHaveBeenCalled();
+  });
+
+  it('allows an authorized admin to demote another ADMIN to TEACHER', async () => {
+    const updated = { id: 'admin-2', email: 'other@example.test', name: 'Other', role: 'TEACHER', status: 'ACTIVE', createdAt: new Date() };
+    const { controller, tx } = userController({
+      user: {
+        findUnique: jest.fn().mockResolvedValue({ id: 'admin-2', role: 'ADMIN', student: null, teacher: null }),
+        update: jest.fn().mockResolvedValue(updated),
+      },
+    });
+    const result = await controller.updateUser('admin-2', { role: 'TEACHER' as never }, adminActor);
+    expect(result.data.role).toBe('TEACHER');
+    expect(tx.user.update).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ role: 'TEACHER' }),
+    }));
+  });
+
+  it('allows renaming a user without changing role', async () => {
+    const updated = { id: 'user-2', email: 'teacher@example.test', name: 'Renamed Teacher', role: 'TEACHER', status: 'ACTIVE', createdAt: new Date() };
+    const { controller, tx } = userController({
+      user: {
+        findUnique: jest.fn().mockResolvedValue({ id: 'user-2', role: 'TEACHER', student: null, teacher: null }),
+        update: jest.fn().mockResolvedValue(updated),
+      },
+    });
+    const result = await controller.updateUser('user-2', { name: 'Renamed Teacher' }, adminActor);
+    expect(result.data.name).toBe('Renamed Teacher');
+    expect(tx.user.update).toHaveBeenCalled();
   });
 });

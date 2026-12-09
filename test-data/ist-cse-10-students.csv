@@ -1,0 +1,11 @@
+student_number,name,email,department_code,enrollment_year,status
+IST-CSE-2024-001,Ayesha Rahman,ayesha.rahman001@ist.edu.bd,CSE,2024,ACTIVE
+IST-CSE-2024-002,Fahim Hasan,fahim.hasan002@ist.edu.bd,CSE,2024,ACTIVE
+IST-CSE-2024-003,Nusrat Jahan,nusrat.jahan003@ist.edu.bd,CSE,2024,ACTIVE
+IST-CSE-2024-004,Rafiul Islam,rafiul.islam004@ist.edu.bd,CSE,2024,ACTIVE
+IST-CSE-2024-005,Maliha Chowdhury,maliha.chowdhury005@ist.edu.bd,CSE,2024,ACTIVE
+IST-CSE-2023-006,Tanvir Ahmed,tanvir.ahmed006@ist.edu.bd,CSE,2023,ACTIVE
+IST-CSE-2023-007,Sabbir Khan,sabbir.khan007@ist.edu.bd,CSE,2023,ACTIVE
+IST-CSE-2023-008,Priya Sultana,priya.sultana008@ist.edu.bd,CSE,2023,ACTIVE
+IST-CSE-2022-009,Imran Hossain,imran.hossain009@ist.edu.bd,CSE,2022,ACTIVE
+IST-CSE-2022-010,Lamia Akter,lamia.akter010@ist.edu.bd,CSE,2022,ACTIVE

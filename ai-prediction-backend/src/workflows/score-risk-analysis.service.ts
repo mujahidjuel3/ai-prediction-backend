@@ -1,11 +1,21 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Inject, Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../prisma/prisma.module';
 
 type RiskBand = 'RISK_FREE' | 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
 
 @Injectable()
 export class ScoreRiskAnalysisService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() @Inject(ConfigService) private readonly config?: ConfigService,
+  ) {}
+
+  thresholdApproval(): 'approved' | 'pending_admin_approval' {
+    return this.config?.get<boolean>('ACADEMIC_RISK_THRESHOLDS_APPROVED') === true
+      ? 'approved'
+      : 'pending_admin_approval';
+  }
 
   private classify(score: number): RiskBand {
     if (score >= 80) return 'RISK_FREE';
@@ -92,6 +102,66 @@ export class ScoreRiskAnalysisService {
       };
     });
 
+    const approval = this.thresholdApproval();
+    const alertCandidates = results.filter((result) => result.average < 50);
+
+    if (approval !== 'approved') {
+      await this.prisma.auditLog.create({
+        data: {
+          actorId,
+          action: 'SCORE_BASED_RISK_ANALYSIS_DRY_RUN',
+          entityType: 'AcademicTerm',
+          entityId: termId,
+          changes: {
+            source: 'AssessmentScore',
+            termCode: term.code,
+            totalScoreRecords: scores.length,
+            studentsAnalyzed: results.length,
+            invalidScores,
+            alertsWouldCreate: alertCandidates.length,
+            persistence: 'dry_run',
+            thresholdApproval: approval,
+            method: 'equal-weighted average of normalized assessment percentages',
+            thresholds: {
+              riskFree: '80-100',
+              low: '65-79.99',
+              medium: '50-64.99',
+              high: '40-49.99',
+              critical: '0-39.99',
+              alertBelow: 50,
+            },
+          },
+        },
+      });
+
+      return {
+        term,
+        methodology: 'SCORE_BASED_ASSESSMENT_NOT_ML_PREDICTION',
+        source: 'AssessmentScore',
+        thresholdApproval: approval,
+        persistence: 'dry_run' as const,
+        summary: {
+          totalScoreRecords: scores.length,
+          studentsAnalyzed: results.length,
+          invalidScores,
+          riskFree: results.filter((r) => r.riskBand === 'RISK_FREE').length,
+          low: results.filter((r) => r.riskBand === 'LOW').length,
+          medium: results.filter((r) => r.riskBand === 'MEDIUM').length,
+          high: results.filter((r) => r.riskBand === 'HIGH').length,
+          critical: results.filter((r) => r.riskBand === 'CRITICAL').length,
+          alertsCreated: 0,
+          alertsUpdated: 0,
+          notificationsCreated: 0,
+          alertsWouldCreate: alertCandidates.length,
+        },
+        students: results,
+        message: 'Thresholds are pending admin approval. Score-risk analysis ran as a dry-run preview; RiskAlert and Notification rows were not persisted.',
+        disclaimer:
+          'Score-based assessment only. It does not represent a validated ML prediction. ' +
+          'No alerts were persisted because risk thresholds are pending admin approval. No automated email was sent.',
+      };
+    }
+
     const admins = await this.prisma.user.findMany({
       where: { role: 'ADMIN', status: 'ACTIVE' },
       select: {
@@ -104,9 +174,7 @@ export class ScoreRiskAnalysisService {
     let alertsUpdated = 0;
     let notificationsCreated = 0;
 
-    for (const result of results) {
-      if (result.average >= 50) continue;
-
+    for (const result of alertCandidates) {
       const critical = result.average < 40;
       const category = critical ? 'SCORE_CRITICAL' : 'SCORE_HIGH';
 
@@ -187,6 +255,8 @@ export class ScoreRiskAnalysisService {
           alertsCreated,
           alertsUpdated,
           notificationsCreated,
+          persistence: 'persisted',
+          thresholdApproval: approval,
           method: 'equal-weighted average of normalized assessment percentages',
           thresholds: {
             riskFree: '80-100',
@@ -204,6 +274,8 @@ export class ScoreRiskAnalysisService {
       term,
       methodology: 'SCORE_BASED_ASSESSMENT_NOT_ML_PREDICTION',
       source: 'AssessmentScore',
+      thresholdApproval: approval,
+      persistence: 'persisted' as const,
       summary: {
         totalScoreRecords: scores.length,
         studentsAnalyzed: results.length,

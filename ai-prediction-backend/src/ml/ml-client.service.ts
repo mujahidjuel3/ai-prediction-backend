@@ -127,6 +127,7 @@ export class MlClientService {
     test_size?: number;
     seed?: number;
     data_mode: 'synthetic_demo' | 'validated_model';
+    i_confirm_university_approvals?: boolean;
   }): Promise<MlTrainingResult> {
     const body = await this.requestJson<{ data: MlTrainingResult }>('POST', '/v1/train', {
       auth: true,

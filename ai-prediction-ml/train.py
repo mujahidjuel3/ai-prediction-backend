@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import platform
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,23 @@ from sklearn.model_selection import GroupShuffleSplit, StratifiedShuffleSplit, t
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
+DATA_MODES = ("synthetic_demo", "validated_model", "production_prediction")
+
+DISCLAIMERS = {
+    "synthetic_demo": (
+        "Synthetic demo artifact for pipeline testing only. Not an actual student risk assessment."
+    ),
+    "validated_model": (
+        "Validated model artifact for controlled evaluation only. "
+        "Not activated for student-facing production predictions; NestJS university gates still apply."
+    ),
+    "production_prediction": (
+        "Production prediction mode is reserved for university-approved use. "
+        "NestJS must still enforce dataset, target, horizon, threshold, feature, review, and consent gates. "
+        "Training here does not activate institutional production predictions."
+    ),
+}
+
 
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
@@ -39,7 +57,34 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--output", type=Path, default=Path("artifacts"))
     p.add_argument("--seed", type=int, default=2026)
     p.add_argument("--test-size", type=float, default=0.2)
+    p.add_argument(
+        "--data-mode",
+        choices=list(DATA_MODES),
+        default="validated_model",
+        help="synthetic_demo for fixtures only; validated_model / production_prediction require university confirmation.",
+    )
+    p.add_argument(
+        "--i-confirm-university-approvals",
+        action="store_true",
+        default=False,
+        help="Required for validated_model and production_prediction. Confirms dataset provenance and policy approvals.",
+    )
     return p
+
+
+def resolve_data_mode(args: argparse.Namespace) -> tuple[str, bool, str]:
+    """Return (operatingMode, isSynthetic, disclaimer). Rejects unconfirmed non-synthetic training."""
+    data_mode = str(getattr(args, "data_mode", "validated_model") or "validated_model").strip().lower()
+    if data_mode not in DATA_MODES:
+        raise ValueError(f"--data-mode must be one of: {', '.join(DATA_MODES)}")
+    is_synthetic = data_mode == "synthetic_demo"
+    confirmed = bool(getattr(args, "i_confirm_university_approvals", False))
+    if not is_synthetic and not confirmed:
+        raise ValueError(
+            "Non-synthetic training requires explicit university approvals confirmation "
+            "(pass --i-confirm-university-approvals). Synthetic demo mode does not require this flag."
+        )
+    return data_mode, is_synthetic, DISCLAIMERS[data_mode]
 
 
 def sha256(path: Path) -> str:
@@ -143,6 +188,10 @@ def evaluate(y_true: np.ndarray, predicted: np.ndarray, probabilities: np.ndarra
 
 
 def train(args: argparse.Namespace) -> dict[str, Any]:
+    operating_mode, is_synthetic, disclaimer = resolve_data_mode(args)
+    confirmed = bool(getattr(args, "i_confirm_university_approvals", False))
+    # Never invent approvals: only true when non-synthetic training was explicitly confirmed.
+    institutional_approvals_confirmed = (not is_synthetic) and confirmed and operating_mode == "validated_model"
     frame = pd.read_csv(args.csv)
     report = validate_and_report(args, frame)
     target = frame[args.target]
@@ -180,20 +229,46 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         probability_calibrated = False
     final_metrics = evaluate(y_test, base.predict(x_test), base.predict_proba(x_test), report["positiveLabel"], base.classes_)
     args.output.mkdir(parents=True, exist_ok=True)
+    model_version = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + winner
     model_path = args.output / "model.joblib"
     joblib.dump(base, model_path)
-    metadata = {"modelVersion": datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + winner,
-        "algorithm": winner, "features": features, "targetColumn": args.target,
-        "targetDefinition": args.target_definition, "positiveLabel": report["positiveLabel"],
-        "classes": report["classes"], "probabilityCalibrated": probability_calibrated,
-        "split": split_name, "trainRows": int(len(train_idx)), "testRows": int(len(test_idx)),
-        "dataSha256": sha256(args.csv), "modelSha256": sha256(model_path), "python": platform.python_version(),
-        "scikitLearn": sklearn.__version__, "seed": args.seed, "metrics": final_metrics,
-        "candidateMetrics": results, "dataQuality": report, "createdAt": datetime.now(timezone.utc).isoformat()}
-    (args.output / "metadata.json").write_text(json.dumps(metadata, indent=2, allow_nan=False), encoding="utf-8")
+    version_dir = args.output / "versions" / model_version
+    version_dir.mkdir(parents=True, exist_ok=True)
+    version_model = version_dir / "model.joblib"
+    shutil.copy2(model_path, version_model)
+    metadata = {
+        "modelVersion": model_version,
+        "algorithm": winner,
+        "features": features,
+        "targetColumn": args.target,
+        "targetDefinition": args.target_definition,
+        "positiveLabel": report["positiveLabel"],
+        "classes": report["classes"],
+        "probabilityCalibrated": probability_calibrated,
+        "split": split_name,
+        "trainRows": int(len(train_idx)),
+        "testRows": int(len(test_idx)),
+        "dataSha256": sha256(args.csv),
+        "modelSha256": sha256(model_path),
+        "python": platform.python_version(),
+        "scikitLearn": sklearn.__version__,
+        "seed": args.seed,
+        "metrics": final_metrics,
+        "candidateMetrics": results,
+        "dataQuality": report,
+        "createdAt": datetime.now(timezone.utc).isoformat(),
+        "operatingMode": operating_mode,
+        "isSynthetic": is_synthetic,
+        "disclaimer": disclaimer,
+        "institutionalApprovalsConfirmed": institutional_approvals_confirmed,
+        "artifactVersionDir": str(Path("versions") / model_version),
+    }
+    metadata_json = json.dumps(metadata, indent=2, allow_nan=False)
+    (args.output / "metadata.json").write_text(metadata_json, encoding="utf-8")
+    (version_dir / "metadata.json").write_text(metadata_json, encoding="utf-8")
     report_path = Path("reports") / f"training-{metadata['modelVersion']}.json"
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(json.dumps(metadata, indent=2, allow_nan=False), encoding="utf-8")
+    report_path.write_text(metadata_json, encoding="utf-8")
     return metadata
 
 
@@ -201,6 +276,13 @@ if __name__ == "__main__":
     arguments = parser().parse_args()
     try:
         result = train(arguments)
-        print(json.dumps({"modelVersion": result["modelVersion"], "metrics": result["metrics"], "probabilityCalibrated": result["probabilityCalibrated"]}, indent=2))
+        print(json.dumps({
+            "modelVersion": result["modelVersion"],
+            "metrics": result["metrics"],
+            "probabilityCalibrated": result["probabilityCalibrated"],
+            "operatingMode": result["operatingMode"],
+            "isSynthetic": result["isSynthetic"],
+            "disclaimer": result["disclaimer"],
+        }, indent=2))
     except Exception as exc:
         raise SystemExit(f"Training stopped: {exc}") from exc

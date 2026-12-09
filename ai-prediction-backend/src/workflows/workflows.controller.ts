@@ -1,13 +1,14 @@
 import { Body, Controller, Get, Headers, Param, Patch, Post, Query, UseGuards, ForbiddenException, NotFoundException, ConflictException, ServiceUnavailableException, BadRequestException } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import { AlertStatus, Role, Prisma } from '@prisma/client';
-import { IsBoolean, IsEmail, IsIn, IsOptional, IsString, IsUUID, MaxLength, MinLength, IsArray, ArrayMaxSize, ArrayUnique, IsNumber, Min, Max } from 'class-validator';
+import { Equals, IsBoolean, IsEmail, IsIn, IsOptional, IsString, IsUUID, MaxLength, MinLength, IsArray, ArrayMaxSize, ArrayUnique, IsNumber, Min, Max, ValidateIf } from 'class-validator';
 import { AuthUser, CurrentUser } from '../common/decorators/current-user.decorator';
 import { Roles } from '../common/decorators/roles.decorator';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { pageQuery } from '../common/pagination';
 import { PrismaService } from '../prisma/prisma.module';
 import { MlClientService } from '../ml/ml-client.service';
+import { ModelActivationService } from '../ml/model-activation.service';
 import { NotificationEmailService } from './notification-email.service';
 import { NotificationGateway } from './notification.gateway';
 import { excludeSyntheticPredictions } from '../common/institutional-prediction';
@@ -34,6 +35,14 @@ class MlTrainingDto {
   @IsOptional() @IsNumber() @Min(0.1) @Max(0.4) test_size?: number;
   @IsOptional() @IsNumber() @Min(1) @Max(999999) seed?: number;
   @IsIn(['synthetic_demo', 'validated_model']) data_mode!: 'synthetic_demo' | 'validated_model';
+  /** Required when data_mode=validated_model. Never invents institutional approval. */
+  @ValidateIf((dto: MlTrainingDto) => dto.data_mode === 'validated_model')
+  @Equals(true)
+  i_confirm_university_approvals?: boolean;
+}
+
+class MlActivateDto {
+  @Equals(true) confirmInstitutionalActivation!: boolean;
 }
 
 class TestEmailDto {
@@ -50,6 +59,7 @@ export class WorkflowsController {
   private readonly notificationGateway: NotificationGateway,
   private readonly demoPredictions: DemoPredictionService,
   private readonly scoreRiskAnalysis: ScoreRiskAnalysisService,
+  private readonly modelActivation: ModelActivationService,
  ) {}
 
  @Roles(Role.ADMIN)
@@ -109,11 +119,20 @@ export class WorkflowsController {
    throw new ServiceUnavailableException('ML integration is disabled.');
   }
 
-  const result = await this.ml.train(dto);
+  if (dto.data_mode === 'validated_model' && dto.i_confirm_university_approvals !== true) {
+   throw new BadRequestException('validated_model training requires i_confirm_university_approvals=true.');
+  }
+
+  const result = await this.ml.train({
+   ...dto,
+   i_confirm_university_approvals: dto.data_mode === 'validated_model' ? true : false,
+  });
   if (result.trainingStatus !== 'STAGED' ||
       result.isSynthetic !== (result.operatingMode === 'synthetic_demo')) {
    throw new BadRequestException('ML service returned an invalid staged training result.');
   }
+
+  const institutionalApprovalsConfirmed = dto.data_mode === 'validated_model' && dto.i_confirm_university_approvals === true && result.isSynthetic === false;
 
   const version = await this.prisma.$transaction(async tx => {
    const model = await tx.modelVersion.create({
@@ -130,6 +149,7 @@ export class WorkflowsController {
       operatingMode: result.operatingMode,
       isSynthetic: result.isSynthetic,
       artifactVersionDir: result.artifactVersionDir,
+      institutionalApprovalsConfirmed,
      } as Prisma.InputJsonValue,
      metrics: {
       metrics: result.metrics,
@@ -139,6 +159,7 @@ export class WorkflowsController {
       disclaimer: result.disclaimer,
       isSynthetic: result.isSynthetic,
       operatingMode: result.operatingMode,
+      institutionalApprovalsConfirmed,
      } as Prisma.InputJsonValue,
      active: false,
     },
@@ -176,14 +197,30 @@ export class WorkflowsController {
   });
   return {
    data: models.map(model => {
-    const schema = model.featureSchema as Record<string, unknown>;
+    const schema = model.featureSchema as Record<string, unknown> | null;
+    const metrics = model.metrics as Record<string, unknown> | null;
     return {
      ...model,
-     isSynthetic: schema?.isSynthetic === true,
+     isSynthetic: schema?.isSynthetic === true || metrics?.isSynthetic === true,
+     operatingMode: schema?.operatingMode ?? metrics?.operatingMode ?? null,
+     institutionalApprovalsConfirmed: schema?.institutionalApprovalsConfirmed === true || metrics?.institutionalApprovalsConfirmed === true,
      status: model.active ? 'ACTIVE' : 'STAGED',
     };
    }),
   };
+ }
+
+ /**
+  * Activate a staged validated_model artifact for production registry use.
+  * Rejects synthetic_demo. Requires env gates + artifact approval metadata + explicit confirm.
+  * Demo prediction workflow remains a separate path.
+  */
+ @Roles(Role.ADMIN) @Post('ml/models/:id/activate') async activateModel(
+  @Param('id') id: string,
+  @Body() dto: MlActivateDto,
+  @CurrentUser() actor: AuthUser,
+ ) {
+  return { data: await this.modelActivation.activate(actor, id, dto.confirmInstitutionalActivation) };
  }
  /**
   * Demo-only synthetic inference + persistence. Explicitly labeled DEMO / SYNTHETIC.

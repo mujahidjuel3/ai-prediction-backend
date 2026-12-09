@@ -115,6 +115,10 @@ describe('AcademicRiskService alert publishing', () => {
   const termId = 'term-1';
   const studentId = 'student-1';
 
+  function config(approved: boolean) {
+    return { get: jest.fn((key: string) => (key === 'ACADEMIC_RISK_THRESHOLDS_APPROVED' ? approved : undefined)) };
+  }
+
   function prisma(overrides?: { existingAlert?: { id: string } | null }) {
     const notification = { findUnique: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({ id: 'notice-1' }) };
     const riskAlert = {
@@ -141,42 +145,74 @@ describe('AcademicRiskService alert publishing', () => {
   it('does not create an alert when attendance is missing', async () => {
     const db = prisma();
     db.attendanceRecord.findMany.mockResolvedValue([]);
-    const service = new AcademicRiskService(db as never);
+    const service = new AcademicRiskService(db as never, config(true) as never);
     const result = await service.analyze(admin, termId, studentId);
     expect(result.alertsCreated).toBe(0);
     expect(result.emailSent).toBe(false);
+    expect(result.persistence).toBe('persisted');
     expect(db.riskAlert.create).not.toHaveBeenCalled();
     expect(db.notification.create).not.toHaveBeenCalled();
   });
 
-  it('creates one alert and one in-app admin notification without an email delivery', async () => {
+  it('creates one alert and one in-app admin notification without an email delivery when thresholds are approved', async () => {
     const db = prisma();
-    const service = new AcademicRiskService(db as never);
+    const service = new AcademicRiskService(db as never, config(true) as never);
     const result = await service.analyze(admin, termId, studentId);
+    expect(result.thresholdApproval).toBe('approved');
+    expect(result.persistence).toBe('persisted');
     expect(result.alertsCreated).toBe(1);
     expect(result.notificationsCreated).toBe(1);
     expect(db.riskAlert.create).toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({ category: 'ATTENDANCE', severity: 'HIGH', status: 'OPEN' }),
     }));
+    const recommendation = JSON.parse(db.riskAlert.create.mock.calls[0][0].data.recommendation);
+    expect(recommendation.thresholdApproval).toBe('approved');
     const notification = db.notification.create.mock.calls[0][0].data;
     expect(notification.emailDelivery).toBeUndefined();
     expect(notification.idempotencyKey).toBe('risk:alert-1:admin-1');
     expect(notification.alertId).toBe('alert-1');
   });
 
-  it('does not duplicate an open alert or its notification', async () => {
+  it('runs a dry-run preview and does not persist alerts when thresholds are unapproved', async () => {
+    const db = prisma();
+    const service = new AcademicRiskService(db as never, config(false) as never);
+    const result = await service.analyze(admin, termId, studentId);
+    expect(result.thresholdApproval).toBe('pending_admin_approval');
+    expect(result.persistence).toBe('dry_run');
+    expect(result.alertsCreated).toBe(0);
+    expect(result.notificationsCreated).toBe(0);
+    expect(result.alertsWouldCreate).toBe(1);
+    expect(result.notificationsWouldCreate).toBe(1);
+    expect(result.analyses[0].actionable.map((reason) => reason.ruleId)).toEqual(['ATTENDANCE']);
+    expect(db.riskAlert.create).not.toHaveBeenCalled();
+    expect(db.notification.create).not.toHaveBeenCalled();
+    expect(db.riskAlert.findFirst).toHaveBeenCalled();
+  });
+
+  it('dry-run reports zero would-create counts when an open alert already exists', async () => {
     const db = prisma({ existingAlert: { id: 'alert-existing' } });
-    const service = new AcademicRiskService(db as never);
+    const service = new AcademicRiskService(db as never, config(false) as never);
+    const result = await service.analyze(admin, termId, studentId);
+    expect(result.persistence).toBe('dry_run');
+    expect(result.alertsWouldCreate).toBe(0);
+    expect(result.notificationsWouldCreate).toBe(0);
+    expect(db.riskAlert.create).not.toHaveBeenCalled();
+    expect(db.notification.create).not.toHaveBeenCalled();
+  });
+
+  it('does not duplicate an open alert or its notification when approved', async () => {
+    const db = prisma({ existingAlert: { id: 'alert-existing' } });
+    const service = new AcademicRiskService(db as never, config(true) as never);
     const result = await service.analyze(admin, termId, studentId);
     expect(result.alertsCreated).toBe(0);
     expect(db.riskAlert.create).not.toHaveBeenCalled();
     expect(db.notification.create).not.toHaveBeenCalled();
   });
 
-  it('skips a repeated notification key', async () => {
+  it('skips a repeated notification key when approved', async () => {
     const db = prisma();
     db.notification.findUnique.mockResolvedValue({ id: 'notice-existing' });
-    const service = new AcademicRiskService(db as never);
+    const service = new AcademicRiskService(db as never, config(true) as never);
     const result = await service.analyze(admin, termId, studentId);
     expect(result.alertsCreated).toBe(1);
     expect(result.notificationsCreated).toBe(0);
@@ -185,17 +221,17 @@ describe('AcademicRiskService alert publishing', () => {
 
   it('refuses a student and a teacher outside an assigned offering', async () => {
     const db = prisma();
-    const service = new AcademicRiskService(db as never);
+    const service = new AcademicRiskService(db as never, config(true) as never);
     await expect(service.analyze(student, termId, studentId)).rejects.toBeInstanceOf(ForbiddenException);
     db.courseOffering.count.mockResolvedValue(0);
     await expect(service.analyze(teacher, termId, studentId)).rejects.toBeInstanceOf(ForbiddenException);
     expect(db.riskAlert.create).not.toHaveBeenCalled();
   });
 
-  it('keeps resolved history by creating a new alert instead of reopening the old row', async () => {
+  it('keeps resolved history by creating a new alert instead of reopening the old row when approved', async () => {
     const db = prisma();
     db.riskAlert.findFirst.mockResolvedValue(null);
-    const service = new AcademicRiskService(db as never);
+    const service = new AcademicRiskService(db as never, config(true) as never);
     await service.analyze(admin, termId, studentId);
     expect(db.riskAlert.findFirst).toHaveBeenCalledWith(expect.objectContaining({
       where: expect.objectContaining({ status: { in: ['OPEN', 'ACKNOWLEDGED'] } }),

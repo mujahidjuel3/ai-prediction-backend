@@ -40,11 +40,30 @@ export class AcademicRiskService {
     }
     if (studentId) await this.assertTeacherAccess(actor, studentId, termId);
     const analyses = await this.build(termId, studentId);
+    const approval = this.thresholdApproval();
+    if (approval !== 'approved') {
+      const preview = await this.previewPublish(analyses, termId);
+      return {
+        engine: 'Rule-Based Academic Risk Analysis' as const,
+        calculationVersion: RISK_CALCULATION_VERSION,
+        thresholdApproval: approval,
+        persistence: 'dry_run' as const,
+        emailSent: false,
+        alertsCreated: 0,
+        notificationsCreated: 0,
+        alertsWouldCreate: preview.alertsWouldCreate,
+        notificationsWouldCreate: preview.notificationsWouldCreate,
+        termId,
+        analyses,
+        message: 'Thresholds are pending admin approval. Analysis ran as a dry-run preview; RiskAlert and Notification rows were not persisted.',
+      };
+    }
     const published = await this.publish(analyses, termId);
     return {
       engine: 'Rule-Based Academic Risk Analysis' as const,
       calculationVersion: RISK_CALCULATION_VERSION,
-      thresholdApproval: this.thresholdApproval(),
+      thresholdApproval: approval,
+      persistence: 'persisted' as const,
       emailSent: false,
       ...published,
       analyses,
@@ -190,6 +209,33 @@ export class AcademicRiskService {
     });
   }
 
+  private async previewPublish(analyses: Array<RiskAnalysis & { studentId: string; termId: string }>, termId: string) {
+    const actionable = analyses.flatMap((analysis) => analysis.actionable.map((reason) => ({ analysis, reason })));
+    if (!actionable.length) return { alertsWouldCreate: 0, notificationsWouldCreate: 0, termId };
+    const admins = await this.prisma.user.findMany({
+      where: { role: Role.ADMIN, status: 'ACTIVE' },
+      select: { id: true, preference: { select: { inApp: true } } },
+    });
+    const eligibleAdmins = admins.filter((admin) => !(admin.preference && admin.preference.inApp === false));
+    let alertsWouldCreate = 0;
+    let notificationsWouldCreate = 0;
+    for (const item of actionable) {
+      const existing = await this.prisma.riskAlert.findFirst({
+        where: {
+          studentId: item.analysis.studentId,
+          termId: item.analysis.termId,
+          category: item.reason.ruleId,
+          status: { in: ['OPEN', 'ACKNOWLEDGED'] },
+        },
+        select: { id: true },
+      });
+      if (existing) continue;
+      alertsWouldCreate += 1;
+      notificationsWouldCreate += eligibleAdmins.length;
+    }
+    return { alertsWouldCreate, notificationsWouldCreate, termId };
+  }
+
   private async publish(analyses: Array<RiskAnalysis & { studentId: string; termId: string }>, termId: string) {
     const actionable = analyses.flatMap((analysis) => analysis.actionable.map((reason) => ({ analysis, reason })));
     if (!actionable.length) return { alertsCreated: 0, notificationsCreated: 0, termId };
@@ -224,7 +270,7 @@ export class AcademicRiskService {
         recommendation: JSON.stringify({
           engine: 'Rule-Based Academic Risk Analysis',
           calculationVersion: RISK_CALCULATION_VERSION,
-          thresholdApproval: 'pending_admin_approval',
+          thresholdApproval: this.thresholdApproval(),
           ruleId: reason.ruleId,
           classification: reason.classification,
           metrics: reason.metrics,
