@@ -1,0 +1,236 @@
+{
+  "modelVersion": "20261210T064020Z-logistic_regression",
+  "algorithm": "logistic_regression",
+  "features": [
+    "attendance_pct",
+    "assessment_pct"
+  ],
+  "targetColumn": "failed",
+  "targetDefinition": "Course failure F versus pass based on actual institutional CourseResult records; retrospective classification, not validated early warning.",
+  "positiveLabel": "1",
+  "classes": [
+    "0",
+    "1"
+  ],
+  "probabilityCalibrated": true,
+  "split": "temporal_holdout",
+  "trainRows": 2050,
+  "testRows": 700,
+  "dataSha256": "03e775adaa7e87bb3c5f87f7a01379c0d96d05732dc11c3d6da9347084a0e31e",
+  "modelSha256": "da0dc3220538425b69c456f2d17dfde3e4678925aa0d8fa4ff5ebb2fab3e5a52",
+  "python": "3.12.16",
+  "scikitLearn": "1.6.1",
+  "seed": 2026,
+  "metrics": {
+    "precision": 0.9591836734693877,
+    "recall": 0.9215686274509803,
+    "f1": 0.94,
+    "confusionMatrix": [
+      [
+        594,
+        4
+      ],
+      [
+        8,
+        94
+      ]
+    ],
+    "classificationReport": {
+      "0": {
+        "precision": 0.9867109634551495,
+        "recall": 0.9933110367892977,
+        "f1-score": 0.99,
+        "support": 598.0
+      },
+      "1": {
+        "precision": 0.9591836734693877,
+        "recall": 0.9215686274509803,
+        "f1-score": 0.94,
+        "support": 102.0
+      },
+      "accuracy": 0.9828571428571429,
+      "macro avg": {
+        "precision": 0.9729473184622686,
+        "recall": 0.957439832120139,
+        "f1-score": 0.965,
+        "support": 700.0
+      },
+      "weighted avg": {
+        "precision": 0.9826998440572242,
+        "recall": 0.9828571428571429,
+        "f1-score": 0.9827142857142857,
+        "support": 700.0
+      }
+    },
+    "prAuc": 0.9955098581633999,
+    "brierScore": 0.010638217944383402,
+    "rocAuc": 0.9992294576693554
+  },
+  "candidateMetrics": {
+    "dummy_prior": {
+      "precision": 0.0,
+      "recall": 0.0,
+      "f1": 0.0,
+      "confusionMatrix": [
+        [
+          598,
+          0
+        ],
+        [
+          102,
+          0
+        ]
+      ],
+      "classificationReport": {
+        "0": {
+          "precision": 0.8542857142857143,
+          "recall": 1.0,
+          "f1-score": 0.9214175654853621,
+          "support": 598.0
+        },
+        "1": {
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1-score": 0.0,
+          "support": 102.0
+        },
+        "accuracy": 0.8542857142857143,
+        "macro avg": {
+          "precision": 0.42714285714285716,
+          "recall": 0.5,
+          "f1-score": 0.46070878274268107,
+          "support": 700.0
+        },
+        "weighted avg": {
+          "precision": 0.7298040816326531,
+          "recall": 0.8542857142857143,
+          "f1-score": 0.7871538630860666,
+          "support": 700.0
+        }
+      },
+      "prAuc": 0.1457142857142857,
+      "brierScore": 0.12458373417183648,
+      "rocAuc": 0.5
+    },
+    "logistic_regression": {
+      "precision": 0.864406779661017,
+      "recall": 1.0,
+      "f1": 0.9272727272727272,
+      "confusionMatrix": [
+        [
+          582,
+          16
+        ],
+        [
+          0,
+          102
+        ]
+      ],
+      "classificationReport": {
+        "0": {
+          "precision": 1.0,
+          "recall": 0.9732441471571907,
+          "f1-score": 0.9864406779661017,
+          "support": 598.0
+        },
+        "1": {
+          "precision": 0.864406779661017,
+          "recall": 1.0,
+          "f1-score": 0.9272727272727272,
+          "support": 102.0
+        },
+        "accuracy": 0.9771428571428571,
+        "macro avg": {
+          "precision": 0.9322033898305084,
+          "recall": 0.9866220735785953,
+          "f1-score": 0.9568567026194145,
+          "support": 700.0
+        },
+        "weighted avg": {
+          "precision": 0.9802421307506053,
+          "recall": 0.9771428571428571,
+          "f1-score": 0.9778190622936386,
+          "support": 700.0
+        }
+      },
+      "prAuc": 0.9955098581633999,
+      "brierScore": 0.01712795934846875,
+      "rocAuc": 0.9992294576693554
+    },
+    "random_forest": {
+      "precision": 0.9065420560747663,
+      "recall": 0.9509803921568627,
+      "f1": 0.9282296650717703,
+      "confusionMatrix": [
+        [
+          588,
+          10
+        ],
+        [
+          5,
+          97
+        ]
+      ],
+      "classificationReport": {
+        "0": {
+          "precision": 0.9915682967959528,
+          "recall": 0.9832775919732442,
+          "f1-score": 0.9874055415617129,
+          "support": 598.0
+        },
+        "1": {
+          "precision": 0.9065420560747663,
+          "recall": 0.9509803921568627,
+          "f1-score": 0.9282296650717703,
+          "support": 102.0
+        },
+        "accuracy": 0.9785714285714285,
+        "macro avg": {
+          "precision": 0.9490551764353596,
+          "recall": 0.9671289920650534,
+          "f1-score": 0.9578176033167416,
+          "support": 700.0
+        },
+        "weighted avg": {
+          "precision": 0.9791787588622942,
+          "recall": 0.9785714285714285,
+          "f1-score": 0.978782770987464,
+          "support": 700.0
+        }
+      },
+      "prAuc": 0.9908192819200856,
+      "brierScore": 0.013990193042972388,
+      "rocAuc": 0.9983359564561611
+    }
+  },
+  "dataQuality": {
+    "rows": 2750,
+    "featureColumns": [
+      "attendance_pct",
+      "assessment_pct"
+    ],
+    "targetColumn": "failed",
+    "targetDefinition": "Course failure F versus pass based on actual institutional CourseResult records; retrospective classification, not validated early warning.",
+    "classes": [
+      "0",
+      "1"
+    ],
+    "positiveLabel": "1",
+    "targetMissing": 0,
+    "missingByColumn": {
+      "attendance_pct": 0,
+      "assessment_pct": 0,
+      "failed": 0
+    },
+    "duplicateRows": 0,
+    "uniqueKey": [],
+    "labelDistribution": {
+      "0": 2370,
+      "1": 380
+    }
+  },
+  "createdAt": "2026-12-10T06:40:20.054942+00:00",
+  "operatingMode": "validated_model",
+  "isSynthetic": false,
+  "disclaimer": "STAGED MODEL: Retrospective course-failure classification only. Institutional validation and separate approval are required before production activation or student-facing use."
+}
