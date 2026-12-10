@@ -3,12 +3,12 @@ name: Build and Push Academic Sentinel ML
 on:
   push:
     paths:
-      - "Dockerfile"
-      - "app/**"
-      - "train.py"
-      - "requirements.txt"
-      - "artifacts/real-academic-model/**"
-      - ".github/workflows/build-ml-image.yml"
+      - "ai-prediction-ml/Dockerfile"
+      - "ai-prediction-ml/app/**"
+      - "ai-prediction-ml/train.py"
+      - "ai-prediction-ml/requirements.txt"
+      - "ai-prediction-ml/artifacts/real-academic-model/**"
+      - "ai-prediction-ml/.github/workflows/build-ml-image.yml"
   workflow_dispatch:
 
 permissions:
@@ -36,8 +36,8 @@ jobs:
       - name: Build and Push
         uses: docker/build-push-action@v6
         with:
-          context: .
-          file: Dockerfile
+          context: ./ai-prediction-ml
+          file: ./ai-prediction-ml/Dockerfile
           push: true
           tags: |
             ghcr.io/mujahidjuel3/academic-sentinel-ml:latest
