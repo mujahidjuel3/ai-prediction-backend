@@ -104,7 +104,7 @@ export class MlClientService {
   }
 
   async institutionalTrain(): Promise<unknown> {
-    return this.requestJson<unknown>('POST', '/v1/institutional/train', { auth: true, payload: {} });
+    return this.requestJson<unknown>('POST', '/v1/train', { auth: true, payload: {} });
   }
 
   async predict(features: Record<string, string | number | null>): Promise<MlPredictionResult> {

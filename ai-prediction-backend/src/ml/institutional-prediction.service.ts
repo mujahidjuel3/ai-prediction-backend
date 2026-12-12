@@ -38,7 +38,7 @@ export class InstitutionalPredictionService {
 
   async readiness(actor: AuthUser) {
     if (actor.role === Role.STUDENT) throw new ForbiddenException('Dataset readiness is limited to administrators and teachers');
-    const report = await this.loadReadiness();
+    const report = LOCAL_INSTITUTIONAL_READINESS;
     return {
       data: {
         ...report,
@@ -67,7 +67,7 @@ export class InstitutionalPredictionService {
         await this.ml.institutionalTrain();
       } catch (error) {
         const message = error instanceof Error ? error.message : 'ML service unavailable';
-        if (!/409|INSUFFICIENT|unavailable|fetch failed|aborted/i.test(message)) throw error;
+        if (!/409|404|INSUFFICIENT|unavailable|fetch failed|aborted/i.test(message)) throw error;
       }
     }
     await this.audit(actor, 'ML_TRAINING_REFUSED', 'institutional-dataset', { modelStatus: 'insufficient_data', activated: false });
@@ -78,6 +78,106 @@ export class InstitutionalPredictionService {
       readiness: LOCAL_INSTITUTIONAL_READINESS,
       modelActivated: false,
     });
+  }
+
+
+  async candidatePrediction(actor: AuthUser, studentId: string) {
+    if (actor.role !== Role.ADMIN) {
+      throw new ForbiddenException('Candidate predictions are limited to administrators');
+    }
+    if (!this.ml.isIntegrationEnabled()) {
+      throw new ServiceUnavailableException('ML integration is disabled');
+    }
+
+    const student = await this.prisma.student.findUnique({
+      where: { id: studentId },
+      select: { id: true, studentNumber: true, name: true },
+    });
+    if (!student) throw new ConflictException('Student not found');
+
+    const attendance = await this.prisma.attendanceRecord.findMany({
+      where: { studentId },
+      select: { status: true },
+    });
+
+    const scores = await this.prisma.assessmentScore.findMany({
+      where: { studentId, score: { not: null } },
+      select: { score: true, assessment: { select: { maxScore: true } } },
+    });
+
+    const attendanceRows = attendance.filter((row) =>
+      String(row.status).toUpperCase() !== 'EXCUSED',
+    );
+    const presentRows = attendanceRows.filter((row) =>
+      ['PRESENT', 'LATE'].includes(String(row.status).toUpperCase()),
+    );
+
+    const validScores = scores
+      .map((row) => ({
+        score: Number(row.score),
+        maxScore: Number(row.assessment.maxScore),
+      }))
+      .filter((row) => Number.isFinite(row.score) && row.maxScore > 0);
+
+    if (!attendanceRows.length || !validScores.length) {
+      return {
+        data: {
+          modelStatus: 'candidate_unavailable',
+          studentId,
+          predictionTarget: 'retrospective_course_failure',
+          probability: null,
+          missingFeatures: [
+            ...(!attendanceRows.length ? ['attendance_pct'] : []),
+            ...(!validScores.length ? ['assessment_pct'] : []),
+          ],
+          disclaimer: 'Candidate inference requires attendance and graded assessment records.',
+        },
+      };
+    }
+
+    const attendancePct = (presentRows.length / attendanceRows.length) * 100;
+    const assessmentPct =
+      validScores.reduce((sum, row) => sum + (row.score / row.maxScore) * 100, 0) /
+      validScores.length;
+
+    const result = await this.ml.predict({
+      attendance_pct: Number(attendancePct.toFixed(2)),
+      assessment_pct: Number(assessmentPct.toFixed(2)),
+    });
+
+    const failProbability =
+      result.probabilities && typeof result.probabilities['1'] === 'number'
+        ? result.probabilities['1']
+        : null;
+
+    await this.audit(actor, 'ML_CANDIDATE_PREDICTION', studentId, {
+      modelStatus: 'candidate_unvalidated',
+    });
+
+    return {
+      data: {
+        modelStatus: 'candidate_unvalidated',
+        modelVersion: result.modelVersion,
+        studentId,
+        studentNumber: student.studentNumber,
+        studentName: student.name,
+        predictionTarget: 'retrospective_course_failure',
+        predictedOutcome: result.prediction,
+        probability: failProbability,
+        confidence: null,
+        features: {
+          attendance_pct: Number(attendancePct.toFixed(2)),
+          assessment_pct: Number(assessmentPct.toFixed(2)),
+        },
+        explanation: [
+          'Inference uses aggregate attendance and graded assessment percentages.',
+          'This model classifies retrospective course failure and is not a next-semester early-warning model.',
+        ],
+        disclaimer: result.disclaimer,
+        studentFacing: false,
+        validated: false,
+      },
+    };
   }
 
   private activationApproved(): boolean {

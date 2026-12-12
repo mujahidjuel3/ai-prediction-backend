@@ -23,6 +23,12 @@ export class InstitutionalPredictionController {
   }
 
   @Roles(Role.ADMIN)
+  @Get('students/:studentId/candidate')
+  candidate(@CurrentUser() actor: AuthUser, @Param('studentId') studentId: string) {
+    return this.predictions.candidatePrediction(actor, studentId);
+  }
+
+  @Roles(Role.ADMIN)
   @Post('train')
   train(@CurrentUser() actor: AuthUser) {
     return this.predictions.train(actor);
