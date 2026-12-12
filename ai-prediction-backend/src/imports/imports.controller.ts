@@ -225,7 +225,7 @@ export class ImportsController{
      changes:{committedRows:rows.length,skippedInvalidRows:job.errorCount}
     }
    });
-  },{maxWait:10000,timeout:60000});
+  },{maxWait:10000,timeout:300000});
 
   return {data:{jobId:id,committedRows:rows.length,skippedInvalidRows:job.errorCount}};
  }
