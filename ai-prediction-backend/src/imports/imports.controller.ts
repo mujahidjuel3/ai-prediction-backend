@@ -2,7 +2,7 @@ import { BadRequestException, Body, ConflictException, Controller, Get, Headers,
 import { ApiTags } from '@nestjs/swagger';
 import { AttendanceStatus, Prisma, Role } from '@prisma/client';
 import { IsBoolean, IsOptional, IsString, MaxLength } from 'class-validator';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { CurrentUser, AuthUser } from '../common/decorators/current-user.decorator';
 import { Roles } from '../common/decorators/roles.decorator';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
@@ -202,12 +202,34 @@ export class ImportsController{
      return {assessmentId:a.id,studentId:r.studentId,score:r.score!};
     });
 
-    for(const item of scoreData){
-     await tx.assessmentScore.upsert({
-      where:{assessmentId_studentId:{assessmentId:item.assessmentId,studentId:item.studentId}},
-      create:item,
-      update:{score:item.score}
-     });
+    const scoreMap = new Map<string, typeof scoreData[number]>();
+    for (const item of scoreData) {
+     scoreMap.set(`${item.assessmentId}|${item.studentId}`, item);
+    }
+    const bulkScores = [...scoreMap.values()];
+
+    for (let i = 0; i < bulkScores.length; i += 500) {
+     const chunk = bulkScores.slice(i, i + 500);
+     const now = new Date();
+
+     const values = Prisma.join(chunk.map(item => Prisma.sql`(
+      ${randomUUID()}::uuid,
+      ${item.assessmentId}::uuid,
+      ${item.studentId}::uuid,
+      ${item.score},
+      ${now}::timestamptz,
+      NULL::uuid
+     )`));
+
+     await tx.$executeRaw(Prisma.sql`
+      INSERT INTO "AssessmentScore"
+       ("id", "assessmentId", "studentId", "score", "updatedAt", "gradedById")
+      VALUES ${values}
+      ON CONFLICT ("assessmentId", "studentId")
+      DO UPDATE SET
+       "score" = EXCLUDED."score",
+       "updatedAt" = EXCLUDED."updatedAt"
+     `);
     }
    }
 
